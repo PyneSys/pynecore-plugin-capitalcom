@@ -96,10 +96,12 @@ from .helpers import (
     EXTRAS_KEY_HELD_CLOSE_SEEDED,
     EXTRAS_KEY_ORDER_LEVEL,
     EXTRAS_KEY_TAKE_OVER_UNPROVEN,
+    _confirm_verdict,
     _extract_reject_reason,
     _is_crossed_working_order_reject,
     _is_funds_reject,
     _is_market_closed_reject,
+    _is_position_gone_reject,
     _modify_exit_dispatch,
     _parse_iso_timestamp,
     _position_legs_from_payload,
@@ -777,7 +779,7 @@ class _ExecutionMixin(_CapitalComBase, ABC):
             trail_offset: float | None,
             qty: float,
             coid: str,
-    ) -> None:
+    ) -> bool | None:
         """Replicate (or clear) a protective bracket on ONE position row.
 
         :class:`~pynecore.core.plugin.broker.PositionPort` transport
@@ -800,11 +802,15 @@ class _ExecutionMixin(_CapitalComBase, ABC):
 
         Idempotent on ``coid``: an unchanged re-amend is a broker-level
         no-op (full replacement with identical values). A vanished leg
-        (``error.not-found.dealId``) is a benign return; a definitive
-        reject raises :class:`ExchangeOrderRejectedError` (on the attach
-        path the core emulator wraps it into
-        :class:`BracketAttachAfterFillRejectedError` and flattens
-        defensively); an ambiguous PUT or confirm round-trip raises
+        (``error.not-found.dealId`` on the PUT, or a REJECTED confirm
+        carrying ``POSITION_NOT_FOUND`` for a position closed before the PUT
+        reached it) is a benign ``False`` return: nothing was written, so the
+        core records no protection on the leg id; a definitive reject raises
+        :class:`ExchangeOrderRejectedError` (on the attach path the core
+        emulator wraps it into :class:`BracketAttachAfterFillRejectedError`
+        and flattens defensively); an ambiguous or unparseable PUT or confirm
+        round-trip, a throttled confirm, or a confirm that is neither ACCEPTED
+        nor REJECTED, raises
         :class:`OrderDispositionUnknownError` so the ownership row stays
         replayable.
 
@@ -863,8 +869,8 @@ class _ExecutionMixin(_CapitalComBase, ABC):
                 ))
             except OrderNotFoundError:
                 # Leg vanished between the emulator's fetch and this amend —
-                # the bracket it would carry is moot.
-                return
+                # the bracket it would carry is moot, and nothing was written.
+                return False
             except ExchangeConnectionError as net:
                 raise OrderDispositionUnknownError(
                     f"Capital PUT positions/{leg_id} ({symbol}) ambiguous during "
@@ -872,7 +878,7 @@ class _ExecutionMixin(_CapitalComBase, ABC):
                     client_order_id=coid,
                     cause=net,
                 ) from net
-            except CapitalComError as exc:
+            except CapitalComApiError as exc:
                 # An unmapped Capital.com API error on the PUT is a definitive
                 # refusal of THIS amend — classify it so the attach path runs
                 # the defensive flatten instead of escaping as an untyped
@@ -880,6 +886,15 @@ class _ExecutionMixin(_CapitalComBase, ABC):
                 # untranslated write fault: an entry block, no flatten).
                 raise ExchangeOrderRejectedError(
                     f"Capital PUT positions/{leg_id} bracket amend refused: {exc}",
+                ) from exc
+            except CapitalComError as exc:
+                # A response arrived but carried no API verdict (schema drift):
+                # the write may have landed, so its outcome stays unknown.
+                raise OrderDispositionUnknownError(
+                    f"Capital PUT positions/{leg_id} ({symbol}) ambiguous during "
+                    f"one-way bracket amend (unparseable response): {exc}",
+                    client_order_id=coid,
+                    cause=exc,
                 ) from exc
 
             if self.store_ctx is not None:
@@ -908,26 +923,45 @@ class _ExecutionMixin(_CapitalComBase, ABC):
                 # the reconcile pass verifies the observed levels later. Mirrors
                 # ``publish_native_failsafe_sl``.
                 protection.accepted()
-                return
+                return None
             try:
                 confirm = await self._call(f'confirms/{deal_ref}', method='get')
-            except (OrderNotFoundError, ExchangeConnectionError) as net:
-                # The PUT went out but its outcome cannot be verified — leave
-                # the ownership row replayable rather than guessing.
+            except (BrokerError, CapitalComError) as net:
+                # The PUT went out but its outcome cannot be verified (the
+                # confirm is missing, unreachable, throttled, refused or
+                # unparseable) — leave the ownership row replayable rather than
+                # guessing. Every error here is about the GET, not the PUT: the
+                # core reads ``ExchangeRateLimitError`` and
+                # ``ExchangeOrderRejectedError`` as "the write was not taken"
+                # and would forget a write that may still apply.
                 raise OrderDispositionUnknownError(
                     f"Capital confirms/{deal_ref} ambiguous after one-way "
                     f"bracket amend on {leg_id} ({symbol}): {net}",
                     client_order_id=coid,
                     cause=net,
                 ) from net
-            if (confirm.get('dealStatus') or '').upper() == 'REJECTED':
+            verdict = _confirm_verdict(confirm)
+            if verdict == 'REJECTED':
                 protection.refused()
                 reason = _extract_reject_reason(confirm)
+                if _is_position_gone_reject(reason):
+                    # The position closed (its stop or limit fired) before the
+                    # PUT reached it: nothing was written, like the 404 above.
+                    return False
                 raise ExchangeOrderRejectedError(
                     f"Capital PUT positions/{leg_id} bracket amend REJECTED "
                     f"(coid={coid}): {reason}",
                 )
+            if verdict != 'ACCEPTED':
+                # A confirm without a verdict proves no outcome, and the write
+                # may be in effect: leave it unknown for the core to settle.
+                raise OrderDispositionUnknownError(
+                    f"Capital confirms/{deal_ref} gave no verdict after one-way "
+                    f"bracket amend on {leg_id} ({symbol}): {confirm!r}",
+                    client_order_id=coid,
+                )
             protection.accepted()
+            return None
 
     async def get_open_orders(
             self, symbol: str | None = None,
@@ -1989,6 +2023,7 @@ class _ExecutionMixin(_CapitalComBase, ABC):
 
                 new_ref = resp.get('dealReference')
                 if new_ref:
+                    unread: Exception | None = None
                     try:
                         attach_confirm = await self._call(
                             f'confirms/{new_ref}', method='get',
@@ -1996,28 +2031,33 @@ class _ExecutionMixin(_CapitalComBase, ABC):
                     except (httpx.TimeoutException, httpx.RequestError,
                             ConnectionError, ExchangeConnectionError,
                             CapitalComError, BrokerError) as net:
-                        # PUT landed, confirm read failed: state on the
-                        # exchange is unknown until the next /positions
-                        # snapshot reveals the real SL/TP. We catch BOTH
-                        # network/timeout AND mapped broker errors here:
-                        # the PUT already returned a ``dealReference``, so
-                        # the bracket may already be attached — a confirm
-                        # GET that 404s (``OrderNotFoundError``), 429s
-                        # (``ExchangeRateLimitError``) or otherwise lands
-                        # on the mapped-broker-error path is just as
-                        # ambiguous as a network timeout. Without this
-                        # branch the persisted TP/SL rows would stay in
-                        # ``submitted`` with no ``OrderDispositionUnknownError``
-                        # park record, so :meth:`_resolve_bracket_leg_disposition`
-                        # would never get a chance to promote or reject
-                        # them — leaving an orphan that can only be cleaned
-                        # up manually.
+                        attach_confirm, unread = {}, net
+                    verdict = _confirm_verdict(attach_confirm)
+                    if verdict is None:
+                        # PUT landed, but its verdict is unknown: the confirm
+                        # read failed, or the confirm carries no ACCEPTED /
+                        # REJECTED verdict. State on the exchange is unknown
+                        # until the next /positions snapshot reveals the real
+                        # SL/TP. A confirm GET that 404s
+                        # (``OrderNotFoundError``), 429s
+                        # (``ExchangeRateLimitError``) or otherwise lands on
+                        # the mapped-broker-error path is just as ambiguous as
+                        # a network timeout: the PUT already returned a
+                        # ``dealReference``, so the bracket may already be
+                        # attached. Without this branch the persisted TP/SL
+                        # rows would stay in ``submitted`` with no
+                        # ``OrderDispositionUnknownError`` park record, so
+                        # :meth:`_resolve_bracket_leg_disposition` would never
+                        # get a chance to promote or reject them — leaving an
+                        # orphan that can only be cleaned up manually.
+                        reason = (str(unread) if unread is not None
+                                  else f"confirm gave no verdict: {attach_confirm!r}")
                         self._mark_bracket_legs_disposition_unknown(
                             intent=intent, parent_coid=target_row.client_order_id,
                             deal_id=deal_id,
                             tp_coid=tp_coid if intent.tp_price is not None else None,
                             sl_coid=sl_coid if sl_in_body else None,
-                            reason=str(net), stage='confirm',
+                            reason=reason, stage='confirm',
                             deal_reference=new_ref,
                         )
                         # Same reasoning as the PUT-timeout path above —
@@ -2028,11 +2068,11 @@ class _ExecutionMixin(_CapitalComBase, ABC):
                                 and self.store_ctx is not None):
                             self.store_ctx.set_order_state(sl_coid, 'confirmed')
                         raise OrderDispositionUnknownError(
-                            f"Capital bracket confirm {new_ref} ambiguous: {net}",
+                            f"Capital bracket confirm {new_ref} ambiguous: {reason}",
                             client_order_id=target_row.client_order_id,
-                            cause=net if isinstance(net, Exception) else None,
-                        ) from net
-                    if (attach_confirm.get('dealStatus') or '').upper() == 'REJECTED':
+                            cause=unread,
+                        ) from unread
+                    if verdict == 'REJECTED':
                         protection.refused()
                         reason = _extract_reject_reason(attach_confirm)
                         self._rollback_bracket_legs(
@@ -4326,12 +4366,13 @@ class _CapitalComEntryHooks:
         """GET ``/confirms/{server_ref}`` and classify the outcome.
 
         ``REJECTED`` maps to :class:`InsufficientMarginError` /
-        :class:`ExchangeOrderRejectedError`, otherwise extract
-        ``dealId`` and the confirm-time fill data. Transport-level
-        failures on the confirms GET are converted to
-        :class:`OrderDispositionUnknownError` so the journal parks the
-        already-submitted order for recovery instead of treating it as
-        a generic dispatch failure.
+        :class:`ExchangeOrderRejectedError`; ``ACCEPTED`` naming a deal
+        yields the ``dealId`` and the confirm-time fill data. Every failure
+        of the confirms GET, a confirm without an ``ACCEPTED`` verdict or a
+        deal, and a market fill without a finite positive ``level`` and
+        ``size``, is converted to :class:`OrderDispositionUnknownError` so
+        the journal parks the already-submitted order for recovery instead
+        of treating it as a generic dispatch failure or a verdict.
 
         A working order's placed level is recorded again first: the journal
         replaces the row's whole extras when it records ``server_ref``.
@@ -4363,18 +4404,19 @@ f'confirms/{server_ref}', method='get',
                 client_order_id=coid,
                 cause=exc,
             ) from exc
-        except CapitalComError as exc:
-            # API error / unparseable body on the confirms READ: the POST
-            # already went out, so its outcome stays unverified — park the
-            # dispatch for recovery rather than crashing the run on a raw
-            # provider error.
+        except (CapitalComError, BrokerError) as exc:
+            # API error / unparseable body / throttle on the confirms READ:
+            # the POST already went out, so its outcome stays unverified —
+            # park the dispatch for recovery rather than reading the GET's
+            # error as a verdict on the POST (a mapped reject would end the
+            # row terminally, a rate limit would leave it unclassified).
             raise OrderDispositionUnknownError(
                 f"Capital GET confirms/{server_ref} ambiguous: {exc}",
                 client_order_id=coid,
                 cause=exc,
             ) from exc
 
-        deal_status = (confirm.get('dealStatus') or '').upper()
+        deal_status = _confirm_verdict(confirm)
         if deal_status == 'REJECTED':
             reason = _extract_reject_reason(confirm)
             if _is_market_closed_reject(reason):
@@ -4386,30 +4428,52 @@ f'confirms/{server_ref}', method='get',
             )
 
         deal_id: str | None = None
-        affected = confirm.get('affectedDeals') or []
-        if affected:
-            deal_id = affected[0].get('dealId')
-        if not deal_id:
-            deal_id = confirm.get('dealId')
-        if deal_id is not None:
-            deal_id = str(deal_id)
+        affected = confirm.get('affectedDeals')
+        if isinstance(affected, list) and affected and isinstance(affected[0], dict):
+            deal_id = _wire_id(affected[0].get('dealId'))
+        if deal_id is None:
+            deal_id = _wire_id(confirm.get('dealId'))
+        if deal_status != 'ACCEPTED' or deal_id is None:
+            # A confirm without an ACCEPTED verdict, or one naming no deal,
+            # proves no outcome the journal could book: the order may rest or
+            # have filled under an id this run does not know. Park it for the
+            # recovery passes, which judge it from the venue's records.
+            raise OrderDispositionUnknownError(
+                f"Capital GET confirms/{server_ref} proved no accepted deal: {confirm!r}",
+                client_order_id=coid,
+            )
         confirmed_level = await self._confirmed_order_level(intent.symbol, confirm)
         if confirmed_level is not None:
             self._record_order_level(coid, confirmed_level)
 
-        level_confirmed = float(confirm.get('level') or 0.0)
-        filled_size = float(confirm.get('size') or self._quantized_qty)
-        confirm_status = (confirm.get('status') or '').upper()
+        confirm_status = str(confirm.get('status') or '').upper()
         is_filled = (
             intent.order_type == OrderType.MARKET
             and confirm_status == 'OPEN'
         )
+        if not is_filled:
+            return ConfirmOutcome(
+                exchange_id=deal_id, is_filled=False, filled_qty=0.0,
+                fill_price=None, raw=confirm,
+            )
 
+        fill_price = _wire_float(confirm.get('level'), finite=True)
+        filled_size = _wire_float(confirm.get('size'), finite=True)
+        if fill_price is None or fill_price <= 0.0 or filled_size is None or filled_size <= 0.0:
+            # The confirm proves the deal but not its fill: booking a zero
+            # price or the requested quantity would journal a fill the venue
+            # never reported. Park the dispatch; the parked-submission retry
+            # takes the deal over from the positions snapshot.
+            raise OrderDispositionUnknownError(
+                f"Capital GET confirms/{server_ref} accepted deal {deal_id} "
+                f"without a usable fill: {confirm!r}",
+                client_order_id=coid,
+            )
         return ConfirmOutcome(
             exchange_id=deal_id,
-            is_filled=is_filled,
-            filled_qty=filled_size if is_filled else 0.0,
-            fill_price=level_confirmed if is_filled else None,
+            is_filled=True,
+            filled_qty=filled_size,
+            fill_price=fill_price,
             raw=confirm,
         )
 

@@ -59,6 +59,7 @@ import pytest
 
 from pynecore.core.broker.exceptions import (
     ExchangeOrderRejectedError,
+    ExchangeRateLimitError,
     MarketClosedError,
     OrderDispositionUnknownError,
     OrderSkippedByPlugin,
@@ -2856,3 +2857,145 @@ def __test_orphan_close_target_row_is_one_transaction__(tmp_path):
     assert ctx.get_order('__pyne_orphan_close__EURUSD__original') is None
     assert not any(call[1] == 'delete' for call in broker._calls)
     store.close()
+
+
+def __test_execute_close_partial_race_without_a_proven_confirm_does_not_delete__(tmp_path):
+    """A confirm that does not prove the POST (a throttled or refused confirm
+    read, or a confirm without an ACCEPTED verdict naming the fresh deal as
+    opened) cannot authorize the corrective DELETE: the close parks, like
+    after an expired confirm, and nothing is deleted."""
+    confirms: tuple[dict, ...] = (
+        {('error', 'confirms/dr-nv', 'get'): ExchangeRateLimitError(
+            'error.too-many.requests', retry_after=1.0)},
+        {('error', 'confirms/dr-nv', 'get'): ExchangeOrderRejectedError(
+            'error.validation.reference')},
+        {('error', 'confirms/dr-nv', 'get'): CapitalComApiError(
+            'API error occured: error.service.unavailable',
+            error_code='error.service.unavailable')},
+        {('confirms/dr-nv', 'get'): {
+            'affectedDeals': [{'dealId': 'fresh', 'status': 'OPENED'}]}},
+        {('confirms/dr-nv', 'get'): {
+            'dealStatus': 'PENDING',
+            'affectedDeals': [{'dealId': 'fresh', 'status': 'OPENED'}]}},
+    )
+    for case, confirm in enumerate(confirms):
+        broker, store, ctx = _make_broker(tmp_path / str(case), responses={
+            ('positions', 'get'): [
+                {'positions': [
+                    {'market': {'epic': 'EURUSD'},
+                     'position': {'dealId': 'orig', 'direction': 'BUY',
+                                  'size': 2.0}},
+                ]},
+                {'positions': [
+                    {'market': {'epic': 'EURUSD'},
+                     'position': {'dealId': 'orig', 'direction': 'BUY',
+                                  'size': 2.0}},
+                ]},
+                {'positions': [
+                    {'market': {'epic': 'EURUSD'},
+                     'position': {'dealId': 'orig', 'direction': 'BUY',
+                                  'size': 2.0}},
+                    {'market': {'epic': 'EURUSD'},
+                     'position': {'dealId': 'fresh', 'direction': 'SELL',
+                                  'size': 1.0}},
+                ]},
+            ],
+            ('positions', 'post'): {'dealReference': 'dr-nv'},
+            ('positions/fresh', 'delete'): {},
+            **confirm,
+        })
+        ctx.upsert_order('coid-entry', symbol='EURUSD', side='buy', qty=2.0,
+                         state='confirmed', pine_entry_id='Long',
+                         exchange_order_id='orig', extras={'kind': 'position'})
+        env = DispatchEnvelope(
+            intent=CloseIntent(
+                pine_id='Long', symbol='EURUSD', side='sell', qty=1.0,
+            ),
+            run_tag='test', bar_ts_ms=1700000000000,
+        )
+
+        with pytest.raises(OrderDispositionUnknownError):
+            asyncio.run(broker.execute_close(env))
+
+        assert not any(c[1] == 'delete' for c in broker._calls), confirm
+        cmd_row = ctx.get_order(env.client_order_id(KIND_CLOSE))
+        assert cmd_row is not None and cmd_row.state == 'disposition_unknown'
+        store.close()
+
+
+class _SequencedErrorBroker(_FakeBroker):
+    """Raise an exception queued in a sequential response list when its turn comes."""
+
+    def _fake_response(self, endpoint, *, data=None, method='post'):
+        value = super()._fake_response(endpoint, data=data, method=method)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
+def __test_execute_close_partial_failed_post_write_read_parks_the_close__(tmp_path):
+    """Once the reduction POST went out, a throttled or refused ``/positions``
+    read after it, or a throttled corrective DELETE, is about that read or
+    DELETE, not the POST: the close parks for the poll's resolver with its
+    corrective-delete evidence instead of escaping as an ordinary failure."""
+    pre = {'positions': [
+        {'market': {'epic': 'EURUSD'},
+         'position': {'dealId': 'orig', 'direction': 'BUY', 'size': 2.0}},
+    ]}
+    with_fresh = {'positions': [
+        {'market': {'epic': 'EURUSD'},
+         'position': {'dealId': 'orig', 'direction': 'BUY', 'size': 2.0}},
+        {'market': {'epic': 'EURUSD'},
+         'position': {'dealId': 'fresh', 'direction': 'SELL', 'size': 1.0}},
+    ]}
+    accepted = {'dealStatus': 'ACCEPTED',
+                'affectedDeals': [{'dealId': 'fresh', 'status': 'OPENED'}]}
+
+    def throttle():
+        return ExchangeRateLimitError('error.too-many.requests', retry_after=1.0)
+
+    def refusal():
+        return CapitalComApiError('API error occured: error.service.unavailable',
+                                  error_code='error.service.unavailable')
+
+    cases: tuple[tuple[dict, str | None, bool], ...] = (
+        # A throttled confirm read, then a throttled snapshot.
+        ({('error', 'confirms/dr-pw', 'get'): throttle(),
+          ('positions', 'get'): [dict(pre), dict(pre), throttle()]}, None, False),
+        # A proven confirm, then a refused snapshot.
+        ({('confirms/dr-pw', 'get'): accepted,
+          ('positions', 'get'): [dict(pre), dict(pre), refusal()]}, None, False),
+        # The corrective DELETE landed, then the second snapshot is throttled.
+        ({('confirms/dr-pw', 'get'): accepted,
+          ('positions/fresh', 'delete'): {},
+          ('positions', 'get'): [dict(pre), dict(pre), with_fresh, throttle()]},
+         'fresh', False),
+        # The corrective DELETE is throttled: it stays pending for the poll.
+        ({('confirms/dr-pw', 'get'): accepted,
+          ('error', 'positions/fresh', 'delete'): throttle(),
+          ('positions', 'get'): [dict(pre), dict(pre), with_fresh, with_fresh]},
+         'fresh', True),
+    )
+    for case, (responses, reverse_id, delete_pending) in enumerate(cases):
+        broker, store, ctx = _make_broker(tmp_path / str(case), responses={
+            ('positions', 'post'): {'dealReference': 'dr-pw'},
+            **responses,
+        }, broker_type=_SequencedErrorBroker)
+        ctx.upsert_order('coid-entry', symbol='EURUSD', side='buy', qty=2.0,
+                         state='confirmed', pine_entry_id='Long',
+                         exchange_order_id='orig', extras={'kind': 'position'})
+        env = DispatchEnvelope(
+            intent=CloseIntent(pine_id='Long', symbol='EURUSD', side='sell', qty=1.0),
+            run_tag='test', bar_ts_ms=1700000000000,
+        )
+
+        with pytest.raises(OrderDispositionUnknownError):
+            asyncio.run(broker.execute_close(env))
+
+        cmd_row = ctx.get_order(env.client_order_id(KIND_CLOSE))
+        assert cmd_row is not None and cmd_row.state == 'disposition_unknown', case
+        extras = cmd_row.extras or {}
+        assert extras.get('pre_target_units') == 200, case
+        assert extras.get('corrected_reverse_deal_id') == reverse_id, case
+        assert bool(extras.get('corrective_delete_pending')) is delete_pending, case
+        store.close()

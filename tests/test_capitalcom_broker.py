@@ -39,7 +39,7 @@ from pynecore_capitalcom import (
     CapitalComError,
 )
 from pynecore_capitalcom.delivery import book_entry
-from pynecore_capitalcom.exceptions import HistoricalPricesNotFoundError
+from pynecore_capitalcom.exceptions import CapitalComApiError, HistoricalPricesNotFoundError
 from pynecore_capitalcom.helpers import (
     EXTRAS_KEY_DEFERRED_CLOSES,
     EXTRAS_KEY_ENTRY_EXECUTED_UTC,
@@ -1433,6 +1433,21 @@ def __test_failsafe_sl_rejected_confirm_raises__(tmp_path):
     with pytest.raises(CapitalComError):
         asyncio.run(broker.publish_native_failsafe_sl(_failsafe_snapshot()))
     store.close()
+
+
+def __test_failsafe_sl_confirm_without_a_verdict_raises__(tmp_path):
+    """A confirm that is neither ACCEPTED nor REJECTED does not prove the stop
+    landed: the PUT is reported as failed, so the engine keeps it pending and
+    puts it again instead of believing the position is protected."""
+    for case, confirm in enumerate(({}, {'dealStatus': None}, {'dealStatus': 'PENDING'})):
+        broker, store, ctx = _make_broker(tmp_path / str(case), responses={
+            ('positions/deal-L', 'put'): {'dealReference': 'r1'},
+            ('confirms/r1', 'get'): confirm,
+        })
+        _seed_failsafe_entry(ctx)
+        with pytest.raises(CapitalComError, match="no verdict"):
+            asyncio.run(broker.publish_native_failsafe_sl(_failsafe_snapshot()))
+        store.close()
 
 
 # === §2.6.7 native fail-safe observed recovery feed (reconcile) ===
@@ -16738,6 +16753,72 @@ def __test_amend_bracket_not_found_is_benign__(tmp_path):
     store.close()
 
 
+def __test_amend_bracket_on_a_vanished_leg_reports_nothing_written__(tmp_path):
+    """A PUT the venue answers with ``error.not-found.dealId`` wrote nothing:
+    the amend returns ``False``, so the core records no protection on the
+    leg id."""
+    broker, store, _ = _make_broker(tmp_path, responses={
+        ('error', 'positions/L1', 'put'): OrderNotFoundError(
+            'error.not-found.dealId', ref_type='deal_id'),
+    })
+    written = asyncio.run(broker.amend_bracket(
+        'EURUSD', 'L1', side='sell',
+        tp_price=1.2, sl_price=None, trail_offset=None, qty=1.0, coid='c1',
+    ))
+    assert written is False
+    store.close()
+
+
+def __test_amend_bracket_confirmed_write_reports_written__(tmp_path):
+    """An accepted amend is a plain confirmation (``None``), never ``False``."""
+    broker, store, _ = _make_broker(tmp_path, responses={
+        ('positions/L1', 'put'): {'dealReference': 'am'},
+        ('confirms/am', 'get'): {'dealStatus': 'ACCEPTED'},
+    })
+    written = asyncio.run(broker.amend_bracket(
+        'EURUSD', 'L1', side='sell',
+        tp_price=1.2, sl_price=None, trail_offset=None, qty=1.0, coid='c1',
+    ))
+    assert written is None
+    store.close()
+
+
+def __test_amend_bracket_on_a_leg_closed_before_its_confirm_reports_nothing_written__(
+        tmp_path):
+    """The venue answers a PUT on a position its stop or limit already closed
+    with a REJECTED confirm carrying ``POSITION_NOT_FOUND`` (measured live):
+    the leg is gone, not refused a level, so the amend returns ``False``
+    instead of raising a reject the attach path would flatten on."""
+    broker, store, _ = _make_broker(tmp_path, responses={
+        ('positions/L1', 'put'): {'dealReference': 'am'},
+        ('confirms/am', 'get'): {'dealStatus': 'REJECTED',
+                                 'rejectReason': 'POSITION_NOT_FOUND'},
+    })
+    written = asyncio.run(broker.amend_bracket(
+        'EURUSD', 'L1', side='sell',
+        tp_price=1.2, sl_price=None, trail_offset=None, qty=1.0, coid='c1',
+    ))
+    assert written is False
+    store.close()
+
+
+def __test_amend_bracket_confirm_without_a_verdict_is_an_unknown_outcome__(tmp_path):
+    """A confirm that is neither ACCEPTED nor REJECTED proves no outcome: the
+    write may still be in effect, so the amend is reported as of unknown
+    disposition rather than confirmed."""
+    for case, confirm in enumerate(({}, {'dealStatus': None}, {'dealStatus': 'PENDING'})):
+        broker, store, _ = _make_broker(tmp_path / str(case), responses={
+            ('positions/L1', 'put'): {'dealReference': 'am'},
+            ('confirms/am', 'get'): confirm,
+        })
+        with pytest.raises(OrderDispositionUnknownError):
+            asyncio.run(broker.amend_bracket(
+                'EURUSD', 'L1', side='sell',
+                tp_price=1.2, sl_price=None, trail_offset=None, qty=1.0, coid='c1',
+            ))
+        store.close()
+
+
 def __test_amend_bracket_rejected_confirm_raises__(tmp_path):
     broker, store, _ = _make_broker(tmp_path, responses={
         ('positions/L1', 'put'): {'dealReference': 'am'},
@@ -16758,6 +16839,166 @@ def __test_amend_bracket_transport_maps_to_disposition_unknown__(tmp_path):
         ('error', 'positions/L1', 'put'): ExchangeConnectionError('drop'),
     })
     with pytest.raises(OrderDispositionUnknownError):
+        asyncio.run(broker.amend_bracket(
+            'EURUSD', 'L1', side='sell',
+            tp_price=1.2, sl_price=None, trail_offset=None, qty=1.0, coid='c1',
+        ))
+    store.close()
+
+
+class _RestPathBroker(_FakeBroker):
+    """A :class:`_FakeBroker` whose ``_call`` runs the real async wrapper and
+    exception mapper, and whose ``__call__`` runs the real REST helper for the
+    endpoints in ``rest_endpoints`` (answered by the patched HTTP client);
+    every other endpoint keeps its canned response."""
+
+    rest_endpoints: frozenset[tuple[str, str]] = frozenset()
+
+    async def _call(self, endpoint, *, data=None, method='post'):
+        return await CapitalCom._call(self, endpoint, data=data, method=method)
+
+    def _call_with_account_write_lock(self, endpoint, *, data=None, method='post'):
+        return self(endpoint, data=data, method=method)
+
+    def __call__(self, endpoint, *, data=None, method='post', _level=0):
+        if (endpoint, method) in self.rest_endpoints:
+            return CapitalCom.__call__(self, endpoint, data=data, method=method, _level=_level)
+        return self._fake_response(endpoint, data=data, method=method)
+
+
+def __test_amend_bracket_malformed_put_response_is_an_unknown_outcome__(
+        tmp_path, monkeypatch):
+    """An HTTP 200 PUT whose JSON body is not an object carries no API verdict,
+    and the write may have landed: the amend is of unknown disposition, never
+    a definitive reject the attach path would flatten on."""
+    broker, store, _ = _make_broker(tmp_path)
+    broker.__class__ = _RestPathBroker
+    broker.rest_endpoints = frozenset({('positions/L1', 'put')})
+    monkeypatch.setattr(
+        _HTTP_CLIENT, "put", lambda url, **kwargs: _MockHttpResponse(200, [], {}),
+    )
+    with pytest.raises(OrderDispositionUnknownError):
+        asyncio.run(broker.amend_bracket(
+            'EURUSD', 'L1', side='sell',
+            tp_price=1.2, sl_price=None, trail_offset=None, qty=1.0, coid='c1',
+        ))
+    store.close()
+
+
+def __test_amend_bracket_malformed_confirm_response_is_an_unknown_outcome__(
+        tmp_path, monkeypatch):
+    """An HTTP 200 confirm whose JSON body is not an object proves no outcome of
+    the PUT that already went out: the amend is of unknown disposition."""
+    broker, store, _ = _make_broker(tmp_path, responses={
+        ('positions/L1', 'put'): {'dealReference': 'am'},
+    })
+    broker.__class__ = _RestPathBroker
+    broker.rest_endpoints = frozenset({('confirms/am', 'get')})
+    monkeypatch.setattr(
+        _HTTP_CLIENT, "get", lambda url, **kwargs: _MockHttpResponse(200, [], {}),
+    )
+    with pytest.raises(OrderDispositionUnknownError):
+        asyncio.run(broker.amend_bracket(
+            'EURUSD', 'L1', side='sell',
+            tp_price=1.2, sl_price=None, trail_offset=None, qty=1.0, coid='c1',
+        ))
+    store.close()
+
+
+def __test_amend_bracket_api_error_on_the_put_stays_a_reject__(tmp_path, monkeypatch):
+    """An unmapped API error code the venue answered the PUT with is still a
+    definitive refusal of the amend."""
+    broker, store, _ = _make_broker(tmp_path)
+    broker.__class__ = _RestPathBroker
+    broker.rest_endpoints = frozenset({('positions/L1', 'put')})
+    monkeypatch.setattr(
+        _HTTP_CLIENT, "put",
+        lambda url, **kwargs: _MockHttpResponse(400, {'errorCode': 'error.unknown.thing'}, {}),
+    )
+    with pytest.raises(ExchangeOrderRejectedError):
+        asyncio.run(broker.amend_bracket(
+            'EURUSD', 'L1', side='sell',
+            tp_price=1.2, sl_price=None, trail_offset=None, qty=1.0, coid='c1',
+        ))
+    store.close()
+
+
+def __test_amend_bracket_undecodable_put_response_is_an_unknown_outcome__(
+        tmp_path, monkeypatch):
+    """An HTTP 200 PUT whose body is not valid UTF-8 carries no API verdict,
+    and the write may have landed: the amend is of unknown disposition, never
+    a raw decoding error."""
+    broker, store, _ = _make_broker(tmp_path)
+    broker.__class__ = _RestPathBroker
+    broker.rest_endpoints = frozenset({('positions/L1', 'put')})
+    monkeypatch.setattr(
+        _HTTP_CLIENT, "put",
+        lambda url, **kwargs: httpx.Response(200, content=b'{"dealReference": "\xff"}'),
+    )
+    with pytest.raises(OrderDispositionUnknownError):
+        asyncio.run(broker.amend_bracket(
+            'EURUSD', 'L1', side='sell',
+            tp_price=1.2, sl_price=None, trail_offset=None, qty=1.0, coid='c1',
+        ))
+    store.close()
+
+
+def __test_amend_bracket_undecodable_confirm_response_is_an_unknown_outcome__(
+        tmp_path, monkeypatch):
+    """An HTTP 200 confirm whose body is not valid UTF-8 proves no outcome of
+    the PUT that already went out: the amend is of unknown disposition."""
+    broker, store, _ = _make_broker(tmp_path, responses={
+        ('positions/L1', 'put'): {'dealReference': 'am'},
+    })
+    broker.__class__ = _RestPathBroker
+    broker.rest_endpoints = frozenset({('confirms/am', 'get')})
+    monkeypatch.setattr(
+        _HTTP_CLIENT, "get",
+        lambda url, **kwargs: httpx.Response(200, content=b'{"dealStatus": "\xff"}'),
+    )
+    with pytest.raises(OrderDispositionUnknownError):
+        asyncio.run(broker.amend_bracket(
+            'EURUSD', 'L1', side='sell',
+            tp_price=1.2, sl_price=None, trail_offset=None, qty=1.0, coid='c1',
+        ))
+    store.close()
+
+
+def __test_amend_bracket_throttled_confirm_is_an_unknown_outcome__(tmp_path, monkeypatch):
+    """A throttle on the confirm GET says nothing about the PUT that already
+    went out: the amend is of unknown disposition, not the venue refusing the
+    write, so the core keeps the write unsettled."""
+    broker, store, _ = _make_broker(tmp_path, responses={
+        ('positions/L1', 'put'): {'dealReference': 'am'},
+    })
+    broker.__class__ = _RestPathBroker
+    broker.rest_endpoints = frozenset({('confirms/am', 'get')})
+    monkeypatch.setattr(
+        _HTTP_CLIENT, "get",
+        lambda url, **kwargs: _MockHttpResponse(
+            429, {'errorCode': 'error.too-many.requests'}, {}),
+    )
+    with pytest.raises(OrderDispositionUnknownError) as excinfo:
+        asyncio.run(broker.amend_bracket(
+            'EURUSD', 'L1', side='sell',
+            tp_price=1.2, sl_price=None, trail_offset=None, qty=1.0, coid='c1',
+        ))
+    assert isinstance(excinfo.value.__cause__, ExchangeRateLimitError)
+    store.close()
+
+
+def __test_amend_bracket_throttled_put_stays_a_rate_limit__(tmp_path, monkeypatch):
+    """A throttle on the PUT itself means the venue did not take the write:
+    it stays a rate-limit verdict."""
+    broker, store, _ = _make_broker(tmp_path)
+    broker.__class__ = _RestPathBroker
+    broker.rest_endpoints = frozenset({('positions/L1', 'put')})
+    monkeypatch.setattr(
+        _HTTP_CLIENT, "put",
+        lambda url, **kwargs: _MockHttpResponse(
+            429, {'errorCode': 'error.too-many.requests'}, {}),
+    )
+    with pytest.raises(ExchangeRateLimitError):
         asyncio.run(broker.amend_bracket(
             'EURUSD', 'L1', side='sell',
             tp_price=1.2, sl_price=None, trail_offset=None, qty=1.0, coid='c1',
@@ -19342,3 +19583,326 @@ def __test_startup_orphan_retirement_is_one_transaction_per_row__(tmp_path):
     assert row is not None and row.closed_ts_ms is not None
     assert _event_kinds(ctx, 'coid-m').count('position_vanished_unattributed') == 1
     store.close()
+
+
+# --- A write's confirm proves its outcome only with an explicit verdict ---
+#
+# ``GET /confirms/{dealReference}`` follows a write that already went out. A
+# confirm read that fails (throttled, refused with an API code, unparseable)
+# says nothing about the write, and a confirm without an ``ACCEPTED`` /
+# ``REJECTED`` ``dealStatus`` proves no outcome either: each write path keeps
+# its write unsettled on such an answer instead of reading it as a verdict.
+
+_NO_VERDICT_CONFIRMS = (
+    {},
+    {'dealStatus': None},
+    {'dealStatus': 7},
+    {'dealStatus': 'PENDING'},
+)
+
+
+def __test_amend_bracket_refused_confirm_read_is_an_unknown_outcome__(tmp_path, monkeypatch):
+    """An API error code the venue answers the confirm GET with refuses the
+    GET, not the PUT that already went out: the amend is of unknown
+    disposition, never the venue refusing the write."""
+    broker, store, _ = _make_broker(tmp_path, responses={
+        ('positions/L1', 'put'): {'dealReference': 'am'},
+    })
+    broker.__class__ = _RestPathBroker
+    broker.rest_endpoints = frozenset({('confirms/am', 'get')})
+    monkeypatch.setattr(
+        _HTTP_CLIENT, "get",
+        lambda url, **kwargs: _MockHttpResponse(
+            400, {'errorCode': 'error.validation.reference'}, {}),
+    )
+    with pytest.raises(OrderDispositionUnknownError) as excinfo:
+        asyncio.run(broker.amend_bracket(
+            'EURUSD', 'L1', side='sell',
+            tp_price=1.2, sl_price=None, trail_offset=None, qty=1.0, coid='c1',
+        ))
+    assert isinstance(excinfo.value.__cause__, ExchangeOrderRejectedError)
+    store.close()
+
+
+def __test_rest_call_non_object_root_is_a_transport_fault__(monkeypatch):
+    """A JSON body whose root is not an object carries no API verdict, like a
+    body that is not JSON: on the broker path it maps to a connection fault,
+    which every write site reads as an unknown outcome."""
+    broker = _FakeBroker(config=_make_config())
+    monkeypatch.setattr(
+        _HTTP_CLIENT, "get", lambda url, **kwargs: _MockHttpResponse(200, [], {}),
+    )
+    with pytest.raises(CapitalComError) as excinfo:
+        broker("positions", method="get")
+    assert isinstance(broker._map_exception(excinfo.value), ExchangeConnectionError)
+
+
+def __test_execute_entry_confirm_without_a_verdict_parks_as_unknown__(tmp_path):
+    """A confirm that is neither ACCEPTED nor REJECTED, or an ACCEPTED one
+    naming no deal, does not prove the entry: the dispatch parks for recovery
+    instead of being journaled confirmed without a venue id."""
+    for case, confirm in enumerate((*_NO_VERDICT_CONFIRMS,
+                                    {'dealStatus': 'ACCEPTED', 'status': 'OPEN'})):
+        broker, store, ctx = _make_broker(tmp_path / str(case), responses={
+            ('positions', 'post'): {'dealReference': 'ref-nv'},
+            ('confirms/ref-nv', 'get'): dict(confirm, level=1.1, size=1.0),
+        })
+        with pytest.raises(OrderDispositionUnknownError) as exc:
+            asyncio.run(broker.execute_entry(_entry_envelope()))
+        row = ctx.get_order(exc.value.client_order_id)
+        assert row is not None and row.state == 'disposition_unknown', confirm
+        store.close()
+
+
+def __test_execute_entry_market_confirm_without_a_usable_fill_parks_as_unknown__(tmp_path):
+    """An ACCEPTED market confirm whose level or size is missing, malformed,
+    zero or negative proves the deal but not the fill: the dispatch parks for
+    the snapshot-driven recovery instead of booking a zero price or the
+    requested quantity."""
+    bad_values = (None, 'garbage', 0, -1.0, float('nan'))
+    cases = ([{'level': bad, 'size': 1.0} for bad in bad_values]
+             + [{'level': 1.1, 'size': bad} for bad in bad_values])
+    for case, fill in enumerate(cases):
+        confirm = {'dealStatus': 'ACCEPTED', 'status': 'OPEN', 'dealId': 'deal-mf'}
+        confirm.update({key: value for key, value in fill.items() if value is not None})
+        broker, store, ctx = _make_broker(tmp_path / str(case), responses={
+            ('positions', 'post'): {'dealReference': 'ref-mf'},
+            ('confirms/ref-mf', 'get'): confirm,
+        })
+        with pytest.raises(OrderDispositionUnknownError) as exc:
+            asyncio.run(broker.execute_entry(_entry_envelope()))
+        row = ctx.get_order(exc.value.client_order_id)
+        assert row is not None and row.state == 'disposition_unknown', fill
+        assert row.filled_qty == 0.0, fill
+        assert ctx.find_by_ref('deal_reference', 'ref-mf') is not None, fill
+        store.close()
+
+
+def __test_execute_entry_throttled_or_refused_confirm_read_parks_as_unknown__(tmp_path):
+    """A throttle or a mapped API refusal on the confirm GET is about the GET:
+    the POST may have landed, so the dispatch parks for recovery instead of
+    escaping as a rate limit or a terminal reject."""
+    for case, error in enumerate((
+            ExchangeRateLimitError('error.too-many.requests', retry_after=1.0),
+            ExchangeOrderRejectedError('error.validation.reference'),
+    )):
+        broker, store, ctx = _make_broker(tmp_path / str(case), responses={
+            ('positions', 'post'): {'dealReference': 'ref-t'},
+            ('error', 'confirms/ref-t', 'get'): error,
+        })
+        with pytest.raises(OrderDispositionUnknownError) as exc:
+            asyncio.run(broker.execute_entry(_entry_envelope()))
+        row = ctx.get_order(exc.value.client_order_id)
+        assert row is not None and row.state == 'disposition_unknown'
+        store.close()
+
+
+def __test_parked_submission_confirm_without_a_verdict_stays_parked__(tmp_path):
+    """The parked-submission retry takes a deal over only on an ACCEPTED
+    confirm; a verdict-less one naming a deal leaves the row parked."""
+    broker, store, ctx = _make_broker(tmp_path, responses={
+        ('confirms/o-ref-nv', 'get'): {'affectedDeals': [{'dealId': 'deal-W9'}]},
+    })
+    ctx.upsert_order('coid-limit', symbol='EURUSD', side='sell', qty=1.0,
+                     state='disposition_unknown', pine_entry_id='S-OCA',
+                     extras={'kind': 'working', 'order_type': 'limit',
+                             'deal_reference': 'o-ref-nv'})
+    ctx.add_ref('coid-limit', 'deal_reference', 'o-ref-nv')
+    ctx.record_park(coid='coid-limit', key='S-OCA', kind='new')
+
+    asyncio.run(_drain_agen(broker._reconcile_snapshot(
+        {}, {'deal-W9': {'workingOrderData': {'dealId': 'deal-W9'}}},
+    )))
+
+    row = ctx.get_order('coid-limit')
+    assert row is not None and row.state == 'disposition_unknown'
+    assert row.exchange_order_id is None
+    assert ctx.find_by_ref('deal_id', 'deal-W9') is None
+    store.close()
+
+
+def __test_parked_submission_throttled_confirm_read_does_not_abort_the_poll__(tmp_path):
+    """A throttled confirm retry leaves the row parked for the next poll."""
+    broker, store, ctx = _make_broker(tmp_path, responses={
+        ('error', 'confirms/o-ref-th', 'get'): ExchangeRateLimitError(
+            'error.too-many.requests', retry_after=1.0),
+    })
+    ctx.upsert_order('coid-limit', symbol='EURUSD', side='sell', qty=1.0,
+                     state='disposition_unknown', pine_entry_id='S-OCA',
+                     extras={'kind': 'working', 'order_type': 'limit',
+                             'deal_reference': 'o-ref-th'})
+    ctx.add_ref('coid-limit', 'deal_reference', 'o-ref-th')
+    ctx.record_park(coid='coid-limit', key='S-OCA', kind='new')
+
+    asyncio.run(_drain_agen(broker._reconcile_snapshot({}, {})))
+
+    row = ctx.get_order('coid-limit')
+    assert row is not None and row.state == 'disposition_unknown'
+    store.close()
+
+
+def __test_execute_exit_bracket_confirm_without_a_verdict_flips_legs_to_unknown__(tmp_path):
+    """A bracket-attach confirm that is neither ACCEPTED nor REJECTED does not
+    prove the protection landed: the legs go to ``disposition_unknown`` for
+    the snapshot to resolve, as after an unreadable confirm."""
+    for case, confirm in enumerate(_NO_VERDICT_CONFIRMS):
+        broker, store, ctx = _make_broker(tmp_path / str(case), responses={
+            ('positions/deal-L', 'put'): {'dealReference': 'attach-nv'},
+            ('confirms/attach-nv', 'get'): confirm,
+        })
+        ctx.upsert_order(
+            'coid-entry', symbol='EURUSD', side='buy', qty=1.0,
+            state='confirmed', pine_entry_id='Long',
+            exchange_order_id='deal-L',
+            extras={'kind': 'position', 'confirm_level': 1.17500},
+        )
+        env = DispatchEnvelope(
+            intent=ExitIntent(
+                pine_id='Bracket', from_entry='Long', symbol='EURUSD',
+                side='sell', qty=1.0, tp_price=1.17900, sl_price=1.17400,
+            ),
+            run_tag='test', bar_ts_ms=1700000000000,
+        )
+        with pytest.raises(OrderDispositionUnknownError):
+            asyncio.run(broker.execute_exit(env))
+        for coid in (env.client_order_id('t'), env.client_order_id('s')):
+            row = ctx.get_order(coid)
+            assert row is not None and row.closed_ts_ms is None
+            assert row.state == 'disposition_unknown', (confirm, row.state)
+        store.close()
+
+
+def __test_modify_exit_confirm_without_a_verdict_flips_legs_to_disposition_unknown__(
+        tmp_path):
+    """A modify-exit confirm that is neither ACCEPTED nor REJECTED does not
+    prove the replacement bracket landed: the legs are parked for the
+    snapshot, as after an unreadable confirm, and nothing is mirrored."""
+    for case, confirm in enumerate(_NO_VERDICT_CONFIRMS):
+        broker, store, ctx = _make_broker(tmp_path / str(case), responses={
+            ('markets/EURUSD', 'get'): _rules_resp_with_snapshot(1.17500, 1.17502),
+            ('positions/deal-L', 'put'): {'dealReference': 'amend-nv'},
+            ('confirms/amend-nv', 'get'): confirm,
+        })
+        ctx.upsert_order(
+            'coid-entry', symbol='EURUSD', side='buy', qty=1.0,
+            state='confirmed', pine_entry_id='Long',
+            exchange_order_id='deal-L',
+            sl_level=1.17400, tp_level=1.17900,
+            extras={'kind': 'position', 'confirm_level': 1.17500},
+        )
+        ctx.add_ref('coid-entry', 'deal_id', 'deal-L')
+        ctx.upsert_order(
+            'coid-tp-old', symbol='EURUSD', side='sell', qty=1.0,
+            state='confirmed', pine_entry_id='Long', from_entry='Long',
+            tp_level=1.17900,
+            extras={'leg_kind': 'tp', 'parent_deal_id': 'deal-L',
+                    'parent_coid': 'coid-entry'},
+        )
+        ctx.upsert_order(
+            'coid-sl-old', symbol='EURUSD', side='sell', qty=1.0,
+            state='confirmed', pine_entry_id='Long', from_entry='Long',
+            sl_level=1.17400,
+            extras={'leg_kind': 'sl', 'parent_deal_id': 'deal-L',
+                    'parent_coid': 'coid-entry'},
+        )
+        old_env = DispatchEnvelope(
+            intent=ExitIntent(
+                pine_id='Bracket', from_entry='Long', symbol='EURUSD',
+                side='sell', qty=1.0, tp_price=1.17900, sl_price=1.17400,
+            ),
+            run_tag='test', bar_ts_ms=1700000000000,
+        )
+        new_env = DispatchEnvelope(
+            intent=ExitIntent(
+                pine_id='Bracket', from_entry='Long', symbol='EURUSD',
+                side='sell', qty=1.0, tp_price=1.18000, sl_price=1.17300,
+            ),
+            run_tag='test', bar_ts_ms=1700000000000,
+        )
+        with pytest.raises(OrderDispositionUnknownError):
+            asyncio.run(broker.modify_exit(old_env, new_env))
+        for coid in ('coid-tp-old', 'coid-sl-old'):
+            row = ctx.get_order(coid)
+            assert row is not None and row.state == 'disposition_unknown', confirm
+            assert row.closed_ts_ms is None
+        store.close()
+
+
+def __test_execute_cancel_bracket_leg_confirm_without_a_verdict_keeps_the_leg__(tmp_path):
+    """A bracket-leg clear whose confirm is neither ACCEPTED nor REJECTED does
+    not prove the level is gone: the cancel is of unknown disposition and the
+    leg row stays live, so a level the venue may still hold is never
+    forgotten."""
+    for case, confirm in enumerate(_NO_VERDICT_CONFIRMS):
+        broker, store, ctx = _make_broker(tmp_path / str(case), responses={
+            ('positions/deal-L', 'put'): {'dealReference': 'cxl-nv'},
+            ('confirms/cxl-nv', 'get'): confirm,
+        })
+        ctx.upsert_order('coid-tp', symbol='EURUSD', side='sell', qty=1.0,
+                         state='confirmed', pine_entry_id='Long',
+                         from_entry='Long',
+                         extras={'leg_kind': 'tp', 'parent_deal_id': 'deal-L'})
+        env = DispatchEnvelope(
+            intent=CancelIntent(pine_id='Long', symbol='EURUSD',
+                                from_entry='Long'),
+            run_tag='test', bar_ts_ms=1700000000000,
+        )
+        with pytest.raises(OrderDispositionUnknownError):
+            asyncio.run(broker.execute_cancel(env))
+        row = ctx.get_order('coid-tp')
+        assert row is not None and row.closed_ts_ms is None, confirm
+        store.close()
+
+
+def __test_trailing_monitor_refused_confirm_read_stays_pending__(tmp_path):
+    """An API error on the activation's confirm GET does not escape the
+    monitor: the activation is not proven, so the row stays ``pending`` and
+    the next tick retries it."""
+    broker, store, ctx = _make_broker(tmp_path, responses={
+        ('positions/deal-L', 'put'): {'dealReference': 'ref-api'},
+        ('error', 'confirms/ref-api', 'get'): CapitalComApiError(
+            'API error occured: error.service.unavailable',
+            error_code='error.service.unavailable'),
+    })
+    ctx.upsert_order('sl-coid', symbol='EURUSD', side='sell', qty=1.0,
+                     state='confirmed', pine_entry_id='Long',
+                     from_entry='Long', trailing_distance=0.005,
+                     extras={'leg_kind': 'sl', 'parent_deal_id': 'deal-L',
+                             'trail_state': 'pending',
+                             'trail_activation_price': 1.15})
+    positions = {'deal-L': {
+        'market': {'epic': 'EURUSD', 'bid': 1.1502, 'offer': 1.1504},
+        'position': {'trailingStop': False},
+    }}
+
+    asyncio.run(broker._trailing_activation_monitor(positions))
+    row = ctx.get_order('sl-coid')
+    assert row is not None and (row.extras or {}).get('trail_state') == 'pending'
+    store.close()
+
+
+def __test_vanished_closing_row_is_not_priced_from_an_unproven_confirm__(tmp_path):
+    """The close price comes from the confirm only on an ACCEPTED verdict with
+    a finite, positive level; a verdict-less, unpriced or unreadable confirm
+    falls back to the live mid."""
+    market = dict(_RULES_RESP)
+    market['snapshot'] = {'bid': 1.2000, 'offer': 1.2002}
+    cases: tuple[dict, ...] = (
+        {('confirms/c-ref', 'get'): {'level': 1.2345}},
+        {('confirms/c-ref', 'get'): {'dealStatus': 'ACCEPTED', 'level': 'NaN'}},
+        {('confirms/c-ref', 'get'): {'dealStatus': 'ACCEPTED', 'level': 'garbage'}},
+        {('error', 'confirms/c-ref', 'get'): ExchangeRateLimitError(
+            'error.too-many.requests', retry_after=1.0)},
+    )
+    for case, confirm in enumerate(cases):
+        broker, store, ctx = _make_broker(tmp_path / str(case), responses={
+            ('markets/EURUSD', 'get'): market,
+            **confirm,
+        })
+        _seed_closing_position(ctx, close_ref='c-ref')
+        events = asyncio.run(_drain_agen(broker._reconcile_snapshot({}, {})))
+        assert len(events) == 1, confirm
+        assert events[0].fill_price == pytest.approx(1.2001), confirm
+        payloads = _event_payloads(ctx, 'closing_row_vanished_close_yielded')
+        assert payloads[0]['price_source'] == 'mid_proxy'
+        store.close()

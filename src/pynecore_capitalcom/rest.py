@@ -6,7 +6,8 @@ HTTP request, ``_call`` offloads it to a worker thread for async
 callers), the session creator (``create_session``), the startup auth
 probe (``get_balance``), the cached preferences fetch
 (``get_preferences``), the account-mode probe
-(``_detect_account_mode``), and the exception mapper that classifies
+(``_detect_account_mode``), the unauthenticated venue clock read
+(``fetch_venue_time``), and the exception mapper that classifies
 Capital.com error codes into the broker taxonomy.
 
 State touched: ``security_token``, ``cst_token``, ``session_data``,
@@ -21,7 +22,6 @@ from contextlib import contextmanager
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
 from typing import Iterator
-from json import JSONDecodeError
 from time import monotonic, sleep, time as epoch_time
 
 import httpx
@@ -34,6 +34,8 @@ from pynecore.core.broker.exceptions import (
     ExchangeRateLimitError,
     InsufficientMarginError,
 )
+from pynecore.core.broker.clock_guard import CLOCK_SAMPLE_TIMEOUT_S
+from pynecore.core.broker.models import VenueTime
 from pynecore.lib.log import broker_info
 
 from ._base import _CapitalComBase
@@ -309,13 +311,19 @@ class _RestSessionMixin(_CapitalComBase, ABC):
             )
         try:
             dict_res = res.json()
-        except JSONDecodeError:
+        except ValueError:
+            # ``JSONDecodeError`` for a body that is not JSON, and
+            # ``UnicodeDecodeError`` for one that is not valid UTF-8.
             raise CapitalComTransportError(
                 f"Capital.com returned a non-JSON body (HTTP {res.status_code}) "
                 f"on {endpoint}: {_body_excerpt(res.text)}"
             )
         if not isinstance(dict_res, dict):
-            raise CapitalComError("REST response root schema changed")
+            # JSON whose root is not an object carries no API verdict either.
+            raise CapitalComTransportError(
+                f"Capital.com REST response root schema changed (HTTP {res.status_code}) "
+                f"on {endpoint}: {_body_excerpt(res.text)}"
+            )
 
         if res.is_error:
             error_code = dict_res.get('errorCode')
@@ -787,6 +795,52 @@ class _RestSessionMixin(_CapitalComBase, ABC):
             if mapped is not None:
                 raise mapped from e
             raise
+
+    # --- venue clock --------------------------------------------------------
+
+    async def fetch_venue_time(self) -> VenueTime:
+        """Read the venue's clock with one ``GET /time`` of the configured REST host.
+
+        The endpoint answers ``{"serverTime": <epoch ms>}`` on the live and the
+        demo host without a session, at millisecond resolution (both measured).
+        The request goes out on the pooled client but not through
+        :meth:`__call__`: it carries no credentials and never refreshes,
+        re-creates or rotates the session, so it also works with a skewed local
+        clock. It skips the per-user request pacing too: the venue's rate limit
+        counts a user's requests and this one carries no user, while a pacing
+        wait would fall inside the round trip the core times.
+
+        Called by the core per the
+        :meth:`~BrokerPlugin.fetch_venue_time` contract: one request per call,
+        no retry.
+
+        :return: The venue time, ``resolution_ms=1``.
+        :raises ExchangeConnectionError: On a transport fault or timeout, a
+            gateway error (HTTP 5xx) or a throttled request (HTTP 429).
+        :raises CapitalComError: On any other answer without a valid time.
+        """
+        url = (rest_url(self._capital_config.demo, self._capital_config.rest_url)
+               + ENDPOINT_PREFIX + 'time')
+        try:
+            res = await asyncio.to_thread(_HTTP_CLIENT.get, url, timeout=CLOCK_SAMPLE_TIMEOUT_S)
+        except httpx.RequestError as exc:
+            raise ExchangeConnectionError(f"Capital.com GET /time failed: {exc!r}") from exc
+        if res.status_code >= 500 or res.status_code == 429:
+            raise ExchangeConnectionError(
+                f"Capital.com GET /time answered HTTP {res.status_code}: "
+                f"{_body_excerpt(res.text)}"
+            )
+        try:
+            body = res.json()
+        except ValueError:
+            body = None
+        server_ms = body.get('serverTime') if isinstance(body, dict) else None
+        if res.is_error or type(server_ms) is not int or server_ms <= 0:
+            raise CapitalComError(
+                f"Capital.com GET /time gave no valid serverTime (HTTP {res.status_code}): "
+                f"{_body_excerpt(res.text)}"
+            )
+        return VenueTime(server_ms=server_ms, resolution_ms=1)
 
     # --- balance / preferences --------------------------------------------
 

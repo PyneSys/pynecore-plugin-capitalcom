@@ -721,6 +721,29 @@ def _extract_error_code(exc: CapitalComError) -> str:
     return message.split(':', 1)[0].strip()
 
 
+_CONFIRM_VERDICTS = frozenset({'ACCEPTED', 'REJECTED'})
+
+
+def _confirm_verdict(confirm: object) -> str | None:
+    """The verdict a ``GET /confirms/{dealReference}`` answer gives on its write.
+
+    Only an explicit ``dealStatus`` of ``ACCEPTED`` or ``REJECTED`` is a
+    verdict. An answer without one (the field missing, ``null``, not a string,
+    or another value) proves no outcome: the write may or may not be in effect.
+
+    :param confirm: The decoded confirm body.
+    :return: ``'ACCEPTED'``, ``'REJECTED'``, or ``None`` when the answer
+        carries no verdict.
+    """
+    if not isinstance(confirm, dict):
+        return None
+    status = confirm.get('dealStatus')
+    if not isinstance(status, str):
+        return None
+    status = status.strip().upper()
+    return status if status in _CONFIRM_VERDICTS else None
+
+
 def _extract_reject_reason(confirm: dict) -> str:
     """Pull the rejection reason out of a Capital.com confirm payload.
 

@@ -664,7 +664,7 @@ class _CapitalComBase(BrokerPlugin[CapitalComConfig], ABC):
             self, symbol: str, leg_id: str, *,
             side: str, tp_price: float | None, sl_price: float | None,
             trail_offset: float | None, qty: float, coid: str,
-    ) -> None: ...
+    ) -> bool | None: ...
 
     async def bracket_matches(
             self, symbol: str, leg_id: str, *,

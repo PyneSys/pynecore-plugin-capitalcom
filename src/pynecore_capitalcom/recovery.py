@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, cast
 import httpx
 
 from pynecore.core.broker.exceptions import (
+    BrokerError,
     ExchangeConnectionError,
     ExchangeRateLimitError,
 )
@@ -87,6 +88,7 @@ from .helpers import (
     EXTRAS_KEY_TAKE_OVER_UNPROVEN,
     _ACTIVITY_LAG_S,
     _ACTIVITY_MAX_PERIOD_S,
+    _confirm_verdict,
     _extract_reject_reason,
     _parse_iso_timestamp,
     _mirror_amended_level,
@@ -2536,9 +2538,10 @@ class _CapitalComResumeHooks:
         absent from both snapshots → rejected
         (``recovery_path='confirm_get_stale_deal'``) — the confirms
         cache outlives the deal itself, so a stale confirm must not
-        fabricate a live order. On :class:`OrderNotFoundError` (TTL
-        expiry) the verdict falls back to the snapshot map
-        (``recovery_path='ttl_fallback_snapshot'``). Without a usable
+        fabricate a live order. On a failed read (TTL expiry, a throttle,
+        a refusal, an unparseable body) or a confirm without an
+        ``ACCEPTED`` / ``REJECTED`` verdict the verdict falls back to the
+        snapshot map (``recovery_path='ttl_fallback_snapshot'``). Without a usable
         ``deal_id`` the verdict is ``still_unknown``.
 
         The ``deal_reference`` is sourced from ``refs`` first and from
@@ -2558,8 +2561,14 @@ class _CapitalComResumeHooks:
             confirm = await self.plugin.call_api(
                 f'confirms/{ref}', method='get',
             )
-        except OrderNotFoundError:
-            # TTL expired — fall back to snapshot match on the ref.
+        except (BrokerError, CapitalComError):
+            # TTL expired, or the read was throttled, refused or unparseable.
+            confirm = None
+        deal_status = _confirm_verdict(confirm)
+        if confirm is None or deal_status is None:
+            # No verdict to read (an unreadable confirm, or one without an
+            # ACCEPTED / REJECTED verdict): fall back to snapshot match on
+            # the ref, evidence of its own.
             hit = self.pos_by_ref.get(ref) or self.wo_by_ref.get(ref)
             if hit is None:
                 return ResumeOutcome(
@@ -2593,7 +2602,6 @@ class _CapitalComResumeHooks:
                 },
             )
 
-        deal_status = (confirm.get('dealStatus') or '').upper()
         if deal_status == 'REJECTED':
             return ResumeOutcome(
                 status='rejected',
@@ -2601,18 +2609,17 @@ class _CapitalComResumeHooks:
                 recovery_path='confirm_get_rejected',
                 recovery_context={'deal_reference': ref},
             )
-        deal_id = None
-        affected = confirm.get('affectedDeals') or []
-        if affected:
-            deal_id = affected[0].get('dealId')
-        if not deal_id:
-            deal_id = confirm.get('dealId')
-        if not deal_id:
+        deal_id: str | None = None
+        affected = confirm.get('affectedDeals')
+        if isinstance(affected, list) and affected and isinstance(affected[0], dict):
+            deal_id = _wire_id(affected[0].get('dealId'))
+        if deal_id is None:
+            deal_id = _wire_id(confirm.get('dealId'))
+        if deal_id is None:
             return ResumeOutcome(
                 status='still_unknown',
                 recovery_path='confirm_get_no_deal_id',
             )
-        deal_id = str(deal_id)
         # An accepted confirm alone does not prove the deal is still
         # alive: the confirms cache outlives the deal (a market entry
         # from a long-dead session confirms "accepted" hours later).
@@ -2713,8 +2720,9 @@ class _CapitalComResumeHooks:
            confirm-phase ambiguity): ``/confirms/{ref}`` GET first;
            ``REJECTED`` → rejected. ``ACCEPTED`` with an echoed level
            that matches ``new_level`` → confirmed pointing at the
-           target's exchange id. TTL miss falls through to
-           snapshot-based verification (path 2).
+           target's exchange id. A failed read (TTL miss, throttle,
+           refusal, unparseable body) or a confirm without a verdict
+           falls through to snapshot-based verification (path 2).
 
         2. **Working-order snapshot at target's exchange id**: the
            target row's ``exchange_order_id`` is looked up in
@@ -2743,17 +2751,18 @@ class _CapitalComResumeHooks:
                 confirm = await self.plugin.call_api(
                     f'confirms/{ref}', method='get',
                 )
-            except OrderNotFoundError:
+            except (BrokerError, CapitalComError):
+                # Expired, throttled, refused or unparseable: path 2 judges.
                 confirm = None
-            if confirm is not None:
-                deal_status = (confirm.get('dealStatus') or '').upper()
-                if deal_status == 'REJECTED':
-                    return ResumeOutcome(
-                        status='rejected',
-                        reject_reason=_extract_reject_reason(confirm),
-                        recovery_path='modify_entry_confirm_rejected',
-                        recovery_context={'deal_reference': ref},
-                    )
+            deal_status = _confirm_verdict(confirm)
+            if confirm is not None and deal_status == 'REJECTED':
+                return ResumeOutcome(
+                    status='rejected',
+                    reject_reason=_extract_reject_reason(confirm),
+                    recovery_path='modify_entry_confirm_rejected',
+                    recovery_context={'deal_reference': ref},
+                )
+            if confirm is not None and deal_status == 'ACCEPTED':
                 echoed_level_raw = confirm.get('level')
                 echoed_level = _wire_float(echoed_level_raw, finite=True)
                 deal_id = confirm.get('dealId')
@@ -2856,18 +2865,19 @@ class _CapitalComResumeHooks:
                 confirm = await self.plugin.call_api(
                     f'confirms/{ref}', method='get',
                 )
-            except OrderNotFoundError:
+            except (BrokerError, CapitalComError):
+                # Expired, throttled, refused or unparseable: the snapshot
+                # judges below.
                 confirm = None
-            if confirm is not None:
-                deal_status = (confirm.get('dealStatus') or '').upper()
-                if deal_status == 'REJECTED':
-                    return ResumeOutcome(
-                        status='rejected',
-                        reject_reason=_extract_reject_reason(confirm),
-                        recovery_path='modify_exit_confirm_rejected',
-                        recovery_context={'deal_reference': ref},
-                    )
-                accepted = deal_status == 'ACCEPTED'
+            deal_status = _confirm_verdict(confirm)
+            if confirm is not None and deal_status == 'REJECTED':
+                return ResumeOutcome(
+                    status='rejected',
+                    reject_reason=_extract_reject_reason(confirm),
+                    recovery_path='modify_exit_confirm_rejected',
+                    recovery_context={'deal_reference': ref},
+                )
+            accepted = deal_status == 'ACCEPTED'
 
         if self.plugin.park_unsettled_modify_exit(row, ref):
             # Neither the amend's completion nor the park of its legs
@@ -3120,7 +3130,8 @@ class _CapitalComResumeHooks:
             confirm = await self.plugin.call_api(
                 f'confirms/{ref}', method='get',
             )
-        except OrderNotFoundError:
+        except (BrokerError, CapitalComError):
+            # Expired, throttled, refused or unparseable.
             return await self._verdict_partial_close_by_target(
                 row,
                 ref=ref,
@@ -3128,7 +3139,15 @@ class _CapitalComResumeHooks:
                 fallback_path='partial_close_confirm_ttl_expired',
             )
 
-        deal_status = (confirm.get('dealStatus') or '').upper()
+        deal_status = _confirm_verdict(confirm)
+        if deal_status is None:
+            # A confirm without a verdict attributes nothing to the POST.
+            return await self._verdict_partial_close_by_target(
+                row,
+                ref=ref,
+                confirm=None,
+                fallback_path='partial_close_confirm_without_verdict',
+            )
         if deal_status == 'REJECTED':
             return ResumeOutcome(
                 status='rejected',

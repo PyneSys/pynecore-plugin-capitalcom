@@ -63,6 +63,7 @@ from .helpers import (
     EXTRAS_KEY_TAKE_OVER_UNPROVEN,
     EXTRAS_KEY_TAKEN_OVER_AT,
     EXTRAS_KEY_TRAIL_COMMAND,
+    _confirm_verdict,
     _extract_reject_reason,
     _is_funds_reject,
     _is_market_closed_reject,
@@ -189,12 +190,19 @@ class _CapitalComModifyEntryHooks:
                     predecessor_cancel_ids=(),
                 )
 
+            # The reference is durable before its confirm is read, so a
+            # restart's recovery can ask the venue about this amend.
+            if self._plugin.store_ctx is not None:
+                self._plugin.store_ctx.add_ref(coid, 'deal_reference', str(deal_ref))
             try:
                 confirm = await self._plugin.call_api(
                     f'confirms/{deal_ref}', method='get',
                 )
             except (httpx.TimeoutException, httpx.RequestError,
-                    ConnectionError, ExchangeConnectionError) as net:
+                    ConnectionError, BrokerError, CapitalComError) as net:
+                # Every failure of the GET (a throttle, a mapped refusal, an
+                # unparseable body included) is about the GET: the PUT went
+                # out and may be in effect.
                 raise OrderDispositionUnknownError(
                     f"Capital GET confirms/{deal_ref} ambiguous after "
                     f"working-order amend: {net}",
@@ -203,7 +211,16 @@ class _CapitalComModifyEntryHooks:
                     predecessor_cancel_ids=(),
                 ) from net
 
-            deal_status = (confirm.get('dealStatus') or '').upper()
+            deal_status = _confirm_verdict(confirm)
+            if deal_status is None:
+                # No verdict: the order may still rest at its old level, and
+                # executing there must not be booked against the new one.
+                raise OrderDispositionUnknownError(
+                    f"Capital GET confirms/{deal_ref} gave no verdict after "
+                    f"working-order amend: {confirm!r}",
+                    client_order_id=coid,
+                    predecessor_cancel_ids=(),
+                )
             if deal_status == 'REJECTED':
                 guard_write.refused()
                 reason = _extract_reject_reason(confirm)
@@ -628,7 +645,16 @@ class _CapitalComCancelHooks:
                                     client_order_id=coid,
                                     cause=net if isinstance(net, Exception) else None,
                                 ) from net
-                        if (confirm.get('dealStatus') or '').upper() == 'REJECTED':
+                        verdict = _confirm_verdict(confirm) if new_ref else 'ACCEPTED'
+                        if verdict is None:
+                            # No verdict: the level may still stand, so the
+                            # leg stays live and the cancel is ambiguous.
+                            raise OrderDispositionUnknownError(
+                                f"Capital cancel-sweep confirm {new_ref} for "
+                                f"positions/{parent_deal_id} gave no verdict: {confirm!r}",
+                                client_order_id=coid,
+                            )
+                        if verdict == 'REJECTED':
                             protection.refused()
                             reject_reason = _extract_reject_reason(confirm)
                         else:
@@ -1358,17 +1384,20 @@ class _CapitalComCloseHooks:
                     client_order_id=coid,
                     cause=net if isinstance(net, Exception) else None,
                 ) from net
-            except OrderNotFoundError:
+            except (BrokerError, CapitalComError):
                 # Confirms TTL/lookup race: the POST landed and a
                 # ``dealReference`` was returned, but the ``confirms``
                 # endpoint cannot find it anymore (Capital.com's TTL
-                # expired between POST and our GET). The post-snapshot
-                # reconcile below still reconstructs the verdict via
-                # the unit delta. Letting ``OrderNotFoundError`` (a
-                # subclass of :class:`ExchangeOrderRejectedError`)
-                # escape would mark this row ``rejected`` — terminal,
-                # no recovery — even though the close almost certainly
-                # netted. Fall through to the post-snapshot path.
+                # expired between POST and our GET), or the GET was
+                # throttled, refused or answered unparseably. The
+                # post-snapshot reconcile below still reconstructs the
+                # verdict via the unit delta. Letting the GET's error
+                # escape would read it as a verdict on the POST: an
+                # ``OrderNotFoundError`` (a subclass of
+                # :class:`ExchangeOrderRejectedError`) would mark this row
+                # ``rejected`` — terminal, no recovery — even though the
+                # close almost certainly netted. Fall through to the
+                # post-snapshot path.
                 pass
             else:
                 # A REJECTED confirm means the reduce POST executed no
@@ -1381,7 +1410,7 @@ class _CapitalComCloseHooks:
                 # exactly like every other POST+confirm path
                 # (``confirm_submission``, working-order amend,
                 # position amend, bracket SL PUT).
-                deal_status = (confirm.get('dealStatus') or '').upper()
+                deal_status = _confirm_verdict(confirm)
                 if deal_status == 'REJECTED':
                     own_close.failed()
                     reason = _extract_reject_reason(confirm)
@@ -1397,13 +1426,21 @@ class _CapitalComCloseHooks:
                         f"Capital confirm REJECTED on partial close: "
                         f"{reason}",
                     )
-                for affected in (confirm.get('affectedDeals') or []):
+                # Only an accepted confirm attributes deals to this POST: a
+                # deal it names may become the target of the corrective
+                # DELETE.
+                affected_deals = (confirm.get('affectedDeals')
+                                  if deal_status == 'ACCEPTED' else None)
+                for affected in (affected_deals if isinstance(affected_deals, list) else []):
+                    if not isinstance(affected, dict):
+                        continue
                     affected_id = _wire_id(affected.get('dealId'))
                     if affected_id is not None:
                         confirm_deal_ids.add(affected_id)
                         if str(affected.get('status') or '').upper() == 'OPENED':
                             confirm_opened_ids.add(affected_id)
-                top_deal_id = _wire_id(confirm.get('dealId'))
+                top_deal_id = (_wire_id(confirm.get('dealId'))
+                               if deal_status == 'ACCEPTED' else None)
                 if top_deal_id is not None:
                     confirm_deal_ids.add(top_deal_id)
 
@@ -1424,7 +1461,18 @@ class _CapitalComCloseHooks:
         expected_post_units = pre_target_units - intent_units
 
         async def position_snapshot() -> list[dict]:
-            snapshot = await self._plugin.call_api('positions', method='get')
+            try:
+                snapshot = await self._plugin.call_api('positions', method='get')
+            except (httpx.TimeoutException, httpx.RequestError, ConnectionError,
+                    BrokerError, CapitalComError) as exc:
+                # The POST already went out: a failed read after it says
+                # nothing about the POST. Park the close; the poll settles it
+                # from the extras journaled before the POST and above.
+                raise OrderDispositionUnknownError(
+                    f"Capital GET positions failed after the partial close POST: {exc}",
+                    client_order_id=coid,
+                    cause=exc,
+                ) from exc
             return [
                 snapshot_row for snapshot_row in (snapshot.get('positions') or [])
                 if (snapshot_row.get('market') or {}).get('epic') == intent.symbol
@@ -1496,6 +1544,15 @@ class _CapitalComCloseHooks:
                     client_order_id=coid,
                     cause=net if isinstance(net, Exception) else None,
                 ) from net
+            except (BrokerError, CapitalComError) as exc:
+                # Throttled, refused or answered unparseably: the DELETE
+                # stays pending like a not-yet-routable deal, and the close
+                # parks below, so the poll repeats it while the leg is listed.
+                logger.warning(
+                    "partial close %s: the corrective DELETE of its reverse leg %s "
+                    "did not land (%s); repeated by the poll", coid, reverse_id, exc,
+                )
+                delete_landed = False
             if store_ctx is not None:
                 # Unjournaled, the pending flag stays set: the poll repeats
                 # the DELETE only while ``/positions`` lists the leg.
@@ -1807,7 +1864,8 @@ class _CapitalComModifyExitHooks:
           ``dealStatus == 'REJECTED'``. The hook logs the rejection event
           and raises :class:`ExchangeOrderRejectedError`.
         * **Ambiguous (PUT timeout / confirm timeout / mapped broker
-          error on confirm):** the broker may already have applied the
+          error on confirm / confirm without an ACCEPTED or REJECTED
+          verdict):** the broker may already have applied the
           amend while we cannot read back. The hook seeds any newly-added
           leg rows in ``disposition_unknown``, stamps
           ``force_disposition_rejected`` on the existing SL row for the
@@ -1866,6 +1924,7 @@ class _CapitalComModifyExitHooks:
             new_ref = _wire_id(resp.get('dealReference'))
             post_put_state: dict = {}
             if new_ref:
+                unread: Exception | None = None
                 try:
                     modify_confirm = await self._plugin.call_api(
                         f'confirms/{new_ref}', method='get',
@@ -1873,33 +1932,38 @@ class _CapitalComModifyExitHooks:
                 except (httpx.TimeoutException, httpx.RequestError,
                         ConnectionError, ExchangeConnectionError,
                         CapitalComError, BrokerError) as net:
-                    # PUT landed (got a dealReference) but the confirm read
-                    # failed. Same ambiguity as PUT-timeout: the broker may
-                    # already have applied the amend. Mapped broker errors
-                    # (404 OrderNotFoundError, 429 ExchangeRateLimitError,
-                    # etc.) on the confirm GET are treated identically to
-                    # network failures here.
+                    modify_confirm, unread = {}, net
+                deal_status = _confirm_verdict(modify_confirm)
+                if deal_status is None:
+                    # PUT landed (got a dealReference) but its verdict is
+                    # unknown: the confirm read failed, or the confirm
+                    # carries no ACCEPTED / REJECTED verdict. Same ambiguity
+                    # as PUT-timeout: the broker may already have applied the
+                    # amend. Mapped broker errors (404 OrderNotFoundError,
+                    # 429 ExchangeRateLimitError, etc.) on the confirm GET
+                    # are treated identically to network failures here.
                     # Persist the server-allocated deal_reference on the
                     # modify command row before raising so restart recovery
                     # (_verdict_modify_exit) can resolve via confirms/{ref}
                     # without falling back to snapshot matching.
+                    reason = (str(unread) if unread is not None
+                              else f"confirm gave no verdict: {modify_confirm!r}")
                     if self._plugin.store_ctx is not None:
                         self._plugin.store_ctx.add_ref(
                             coid, 'deal_reference', new_ref,
                         )
                     self._park_legs_for_snapshot(
-                        new_intent, reason=str(net), stage='confirm',
+                        new_intent, reason=reason, stage='confirm',
                         deal_reference=new_ref,
                     )
                     raise OrderDispositionUnknownError(
                         f"Capital modify_exit confirm {new_ref} "
-                        f"ambiguous: {net}",
+                        f"ambiguous: {reason}",
                         client_order_id=self._target_row.client_order_id,
-                        cause=net if isinstance(net, Exception) else None,
+                        cause=unread,
                         predecessor_cancel_ids=(),
-                    ) from net
+                    ) from unread
 
-                deal_status = (modify_confirm.get('dealStatus') or '').upper()
                 if deal_status == 'REJECTED':
                     protection.refused()
                     reason = _extract_reject_reason(modify_confirm)

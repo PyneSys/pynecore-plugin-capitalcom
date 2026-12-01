@@ -28,6 +28,7 @@ silently invisible to the rest of the plugin.
 """
 import asyncio
 
+from pynecore.core.broker.exceptions import ExchangeRateLimitError
 from pynecore.core.broker.models import EntryIntent  # noqa: F401 — keep import path warm
 from pynecore.core.broker.run_identity import RunIdentity
 from pynecore.core.broker.storage import BrokerStore
@@ -781,4 +782,64 @@ def __test_recovery_counts_one_candidate_per_deal__(tmp_path):
     asyncio.run(broker._recover_in_flight_submissions())
 
     _assert_confirmed_contract(ctx, coid='coid-limit', deal_id='DEAL-LIMIT')
+    store.close()
+
+
+def __test_recovery_failed_confirm_read_falls_back_and_keeps_recovering__(tmp_path):
+    """A throttled confirm GET does not abort startup recovery: the row is
+    judged from the snapshot like after an expired confirm, and the next
+    pending row is still recovered."""
+    broker, store, ctx = _open_broker(tmp_path, responses={
+        ('positions', 'get'): {'positions': [
+            {'position': {'dealReference': 'REF-TH', 'dealId': 'DEAL-TH'}},
+            {'position': {'dealId': 'DEAL-OK'}},
+        ]},
+        ('workingorders', 'get'): {'workingOrders': []},
+        ('history/activity', 'get'): {'activities': []},
+        ('error', 'confirms/REF-TH', 'get'): ExchangeRateLimitError(
+            'error.too-many.requests', retry_after=1.0),
+        ('confirms/REF-OK', 'get'): {
+            'dealStatus': 'ACCEPTED', 'status': 'OPEN',
+            'dealId': 'DEAL-OK', 'level': 1.1, 'size': 1.0,
+        },
+    })
+    for coid, ref in (('coid-th', 'REF-TH'), ('coid-ok', 'REF-OK')):
+        ctx.upsert_order(
+            coid, symbol='EURUSD', side='buy', qty=1.0,
+            state='server_ref_seen', pine_entry_id=coid, intent_key=coid,
+            extras={'kind': 'position', 'order_type': 'market',
+                    'deal_reference': ref},
+        )
+        ctx.add_ref(coid, 'deal_reference', ref)
+
+    asyncio.run(broker._recover_in_flight_submissions())
+
+    _assert_confirmed_contract(ctx, coid='coid-th', deal_id='DEAL-TH')
+    _assert_confirmed_contract(ctx, coid='coid-ok', deal_id='DEAL-OK')
+    store.close()
+
+
+def __test_recovery_confirm_without_a_verdict_does_not_reject__(tmp_path):
+    """A confirm without an ACCEPTED verdict proves nothing about its deal: a
+    deal it names that no snapshot lists does not reject the entry as a
+    stale confirm, and the row stays unresolved."""
+    broker, store, ctx = _open_broker(tmp_path, responses={
+        ('positions', 'get'): {'positions': []},
+        ('workingorders', 'get'): {'workingOrders': []},
+        ('history/activity', 'get'): {'activities': []},
+        ('confirms/REF-NV', 'get'): {'status': 'OPEN', 'dealId': 'DEAL-NV'},
+    })
+    ctx.upsert_order(
+        'coid-nv', symbol='EURUSD', side='buy', qty=1.0,
+        state='server_ref_seen', pine_entry_id='Long', intent_key='Long',
+        extras={'kind': 'position', 'order_type': 'market',
+                'deal_reference': 'REF-NV'},
+    )
+    ctx.add_ref('coid-nv', 'deal_reference', 'REF-NV')
+
+    asyncio.run(broker._recover_in_flight_submissions())
+
+    row = ctx.get_order('coid-nv')
+    assert row is not None and row.state == 'server_ref_seen'
+    assert row.closed_ts_ms is None
     store.close()

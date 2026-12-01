@@ -35,6 +35,7 @@ from ._base import _CapitalComBase
 from .exceptions import CapitalComError
 from .helpers import (
     EXTRAS_KEY_TRAIL_COMMAND,
+    _confirm_verdict,
     _extract_reject_reason,
     _trail_activation_key,
     _wire_float,
@@ -464,7 +465,7 @@ class _BracketMixin(_CapitalComBase, ABC):
                             confirm = await self._call(
                                 f'confirms/{deal_ref}', method='get',
                             )
-                            if (confirm.get('dealStatus') or '').upper() == 'REJECTED':
+                            if _confirm_verdict(confirm) == 'REJECTED':
                                 protection.refused()
                                 self.store_ctx.log_event(
                                     'trailing_activation_rejected',
@@ -477,7 +478,7 @@ class _BracketMixin(_CapitalComBase, ABC):
                                 )
                                 continue
                         protection.accepted()
-                except BrokerError:
+                except (BrokerError, CapitalComError):
                     # Stay in pending; next tick re-tries.
                     continue
                 # The venue took the trailing pair. A journal write that fails
@@ -592,7 +593,7 @@ class _BracketMixin(_CapitalComBase, ABC):
         this reason).
 
         Raises (rather than returning) on an unresolved dealId, a mapped
-        broker error, or a ``REJECTED`` confirm, so the engine records a PUT
+        broker error, or a confirm that is not ``ACCEPTED``, so the engine records a PUT
         failure and degrades the fail-safe instead of believing the stop
         landed.
 
@@ -675,11 +676,21 @@ class _BracketMixin(_CapitalComBase, ABC):
                 # dealReference is present.
                 continue
             confirm = await self._call(f'confirms/{deal_ref}', method='get')
-            if (confirm.get('dealStatus') or '').upper() == 'REJECTED':
+            verdict = _confirm_verdict(confirm)
+            if verdict == 'REJECTED':
                 reason = _extract_reject_reason(confirm)
                 raise CapitalComError(
                     f"native fail-safe SL PUT REJECTED for dealId {deal_id} "
                     f"(parent {snapshot.parent_entry_dispatch_ref!r}): {reason}"
+                )
+            if verdict != 'ACCEPTED':
+                # A confirm without a verdict does not prove the stop landed:
+                # report the PUT failed so the engine keeps it pending and
+                # puts it again (a full replacement, so a repeat is harmless).
+                raise CapitalComError(
+                    f"native fail-safe SL PUT confirm gave no verdict for dealId "
+                    f"{deal_id} (parent {snapshot.parent_entry_dispatch_ref!r}): "
+                    f"{confirm!r}"
                 )
 
     async def _failsafe_leg_ids(

@@ -96,6 +96,7 @@ from .helpers import (
     _ACTIVITY_LAG_S,
     _POLL_INTERVAL_S,
     _UNANNOUNCED_FILL_GRACE_S,
+    _confirm_verdict,
     _extract_reject_reason,
     _held_close_label,
     _mirror_amended_level,
@@ -1184,7 +1185,8 @@ class _ReconcileMixin(_CapitalComBase, ABC):
 
         The fill is priced from ``GET /confirms/{close_deal_reference}``
         (the reference the DELETE returned) when the venue still serves
-        it, otherwise from the live mid quote — the venue exposes no
+        it with an ``ACCEPTED`` verdict and a finite, positive level,
+        otherwise from the live mid quote — the venue exposes no
         other post-hoc record of the close price, and the same proxy
         already prices a manual partial close whose activity carries no
         level. Returns ``None`` when neither source yields a price: the
@@ -1211,13 +1213,17 @@ class _ReconcileMixin(_CapitalComBase, ABC):
                     f'confirms/{close_ref}', method='get',
                 )
             except (httpx.TimeoutException, httpx.RequestError,
-                    ConnectionError, ExchangeConnectionError,
-                    OrderNotFoundError, CapitalComError):
+                    ConnectionError, BrokerError, CapitalComError):
+                # Unreadable (expired, throttled, unparseable): no price
+                # evidence, the mid below prices the close.
                 confirm = {}
-            if (confirm.get('dealStatus') or '').upper() != 'REJECTED':
-                price = float(confirm.get('level') or 0.0)
-                if price > 0.0:
-                    price_source = 'close_confirm'
+            # Only an accepted close prices the fill; any other answer leaves
+            # it to the mid below.
+            level = (_wire_float(confirm.get('level'), finite=True)
+                     if _confirm_verdict(confirm) == 'ACCEPTED' else None)
+            if level is not None and level > 0.0:
+                price = level
+                price_source = 'close_confirm'
         if price <= 0.0:
             try:
                 mid = await self._get_current_mid_price(row.symbol)
@@ -1328,7 +1334,9 @@ class _ReconcileMixin(_CapitalComBase, ABC):
           within the glitch window is indistinguishable from a
           confirms/positions race, and a later poll (or the cycle-end
           verdict) resolves it honestly.
-        * transport error / still not found → stay parked; the next
+        * a failed confirm read (transport error, still not found,
+          throttled, refused, unparseable) or a confirm without an
+          ``ACCEPTED`` / ``REJECTED`` verdict → stay parked; the next
           poll retries. The glitch windows measured on this venue span
           minutes, the confirms ledger indexes the reference eventually.
         """
@@ -1350,12 +1358,17 @@ class _ReconcileMixin(_CapitalComBase, ABC):
                     f'confirms/{deal_ref}', method='get',
                 )
             except (httpx.TimeoutException, httpx.RequestError,
-                    ConnectionError, ExchangeConnectionError,
-                    OrderNotFoundError, CapitalComError):
+                    ConnectionError, BrokerError, CapitalComError):
+                # Unreachable, expired, throttled, refused or unparseable:
+                # stay parked, the next poll asks again.
                 continue
 
             coid = row.client_order_id
-            deal_status = (confirm.get('dealStatus') or '').upper()
+            deal_status = _confirm_verdict(confirm)
+            if deal_status is None:
+                # No verdict: the deals the confirm names are not proven the
+                # dispatch's. Stay parked, the next poll asks again.
+                continue
             if deal_status == 'REJECTED':
                 # One transaction: a row flipped ``rejected`` without its
                 # close or park resolution is never retried (only parked rows
@@ -1375,8 +1388,8 @@ class _ReconcileMixin(_CapitalComBase, ABC):
                 continue
 
             deal_id: str | None = None
-            affected = confirm.get('affectedDeals') or []
-            if affected:
+            affected = confirm.get('affectedDeals')
+            if isinstance(affected, list) and affected and isinstance(affected[0], dict):
                 deal_id = _wire_id(affected[0].get('dealId'))
             if deal_id is None:
                 deal_id = _wire_id(confirm.get('dealId'))

@@ -29,6 +29,7 @@ import pytest
 
 from pynecore.core.broker.exceptions import (
     ExchangeOrderRejectedError,
+    ExchangeRateLimitError,
     OrderDispositionUnknownError,
 )
 from pynecore.core.broker.idempotency import (
@@ -43,6 +44,7 @@ from pynecore.core.broker.storage import BrokerStore
 from pynecore.core.broker.store_helpers import KIND_MODIFY_ENTRY
 
 from pynecore_capitalcom import CapitalCom, CapitalComConfig
+from pynecore_capitalcom.exceptions import CapitalComApiError, CapitalComTransportError
 
 
 def main():
@@ -415,3 +417,102 @@ def __test_modify_entry_recovery_no_target_keeps_pending__(tmp_path):
     # still_unknown → row stays as-is (engine reconciler retries).
     assert cmd_row.state == 'submitted'
     store.close()
+
+
+def __test_modify_entry_confirm_without_a_verdict_is_an_unknown_outcome__(tmp_path):
+    """A working-order amend whose confirm is neither ACCEPTED nor REJECTED
+    does not prove the new level: the command parks and the target keeps its
+    old level, since the order may still rest (and execute) at it."""
+    for case, confirm in enumerate((
+            {}, {'dealStatus': None}, {'dealStatus': 7},
+            {'dealStatus': 'PENDING', 'level': 1.25},
+    )):
+        broker, store, ctx = _make_broker(tmp_path / str(case), responses={
+            ('workingorders/wo-1', 'put'): {'dealReference': 'amend-ref'},
+            ('confirms/amend-ref', 'get'): confirm,
+        })
+        old = _envelope(limit=1.20)
+        new = _envelope(limit=1.25)
+        target_coid = old.client_order_id(KIND_ENTRY)
+        _seed_target(ctx, coid=target_coid, exchange_id='wo-1', level=1.20)
+
+        with pytest.raises(OrderDispositionUnknownError):
+            asyncio.run(broker.modify_entry(old, new))
+
+        cmd_row = ctx.get_order(new.client_order_id(COID_KIND_MODIFY_ENTRY))
+        assert cmd_row is not None and cmd_row.state == 'disposition_unknown', confirm
+        target_row = ctx.get_order(target_coid)
+        assert target_row is not None
+        assert (target_row.extras or {}).get('amended_level') is None
+        store.close()
+
+
+def __test_modify_entry_failed_confirm_read_is_an_unknown_outcome__(tmp_path):
+    """A throttled, refused or unparseable confirm GET says nothing about the
+    PUT that already went out: the amend parks instead of reading as the
+    venue refusing it."""
+    for case, error in enumerate((
+            ExchangeRateLimitError('error.too-many.requests', retry_after=1.0),
+            ExchangeOrderRejectedError('error.validation.reference'),
+            CapitalComApiError('API error occured: error.service.unavailable',
+                               error_code='error.service.unavailable'),
+            CapitalComTransportError('non-JSON body'),
+    )):
+        broker, store, ctx = _make_broker(tmp_path / str(case), responses={
+            ('workingorders/wo-1', 'put'): {'dealReference': 'amend-ref'},
+            ('error', 'confirms/amend-ref', 'get'): error,
+        })
+        old = _envelope(limit=1.20)
+        new = _envelope(limit=1.25)
+        target_coid = old.client_order_id(KIND_ENTRY)
+        _seed_target(ctx, coid=target_coid, exchange_id='wo-1', level=1.20)
+
+        with pytest.raises(OrderDispositionUnknownError):
+            asyncio.run(broker.modify_entry(old, new))
+
+        cmd_row = ctx.get_order(new.client_order_id(COID_KIND_MODIFY_ENTRY))
+        assert cmd_row is not None and cmd_row.state == 'disposition_unknown', error
+        store.close()
+
+
+def __test_modify_entry_recovery_needs_an_accepted_confirm__(tmp_path):
+    """Recovery confirms the amend from its confirm only on an ACCEPTED verdict;
+    a verdict-less confirm echoing the level, or a confirm read that fails,
+    falls back to the working-order snapshot, which here does not show the
+    new level, so the amend stays unresolved."""
+    for case, confirm in enumerate((
+            {('confirms/amend-ref', 'get'): {'level': 1.25, 'dealId': 'wo-1'}},
+            {('error', 'confirms/amend-ref', 'get'): ExchangeRateLimitError(
+                'error.too-many.requests', retry_after=1.0)},
+    )):
+        broker, store, ctx = _make_broker(tmp_path / str(case), responses={
+            ('positions', 'get'): {'positions': []},
+            ('workingorders', 'get'): {'workingOrders': [
+                {'workingOrderData': {'dealId': 'wo-1', 'orderLevel': 1.20}},
+            ]},
+            ('history/activity', 'get'): {'activities': []},
+            **confirm,
+        })
+        target_coid = 'target-wo'
+        _seed_target(ctx, coid=target_coid, exchange_id='wo-1', level=1.20)
+        cmd_coid = 'modify-cmd-nv'
+        ctx.upsert_order(
+            cmd_coid, symbol='EURUSD', side='buy', qty=1.0,
+            state='server_ref_seen', pine_entry_id='Long',
+            extras={
+                'kind': KIND_MODIFY_ENTRY,
+                'target_coid': target_coid,
+                'new_level': 1.25,
+                'deal_reference': 'amend-ref',
+            },
+        )
+        ctx.add_ref(cmd_coid, 'deal_reference', 'amend-ref')
+
+        asyncio.run(broker._recover_in_flight_submissions())
+
+        cmd_row = ctx.get_order(cmd_coid)
+        assert cmd_row is not None and cmd_row.state == 'server_ref_seen', confirm
+        target_row = ctx.get_order(target_coid)
+        assert target_row is not None
+        assert (target_row.extras or {}).get('amended_level') is None
+        store.close()
