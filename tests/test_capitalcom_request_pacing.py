@@ -13,8 +13,10 @@ import httpx
 import pytest
 
 from pynecore_capitalcom import CapitalCom, CapitalComConfig, rest
+from pynecore_capitalcom.exceptions import CapitalComError
 
 _REAL_PACE_REQUEST = rest._pace_request
+_REAL_PACE_SESSION_CREATE = rest._pace_session_create
 
 
 @pytest.fixture
@@ -22,6 +24,7 @@ def paced_clock(monkeypatch, tmp_path):
     """A frozen monotonic clock, recorded waits and a private slot directory."""
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setattr(rest, '_pace_request', _REAL_PACE_REQUEST)
+    monkeypatch.setattr(rest, '_pace_session_create', _REAL_PACE_SESSION_CREATE)
     clock = {'now': 1000.0, 'waits': []}
     waits_lock = threading.Lock()
 
@@ -123,3 +126,51 @@ def __test_every_rest_call_is_paced_before_the_send__(monkeypatch):
     monkeypatch.setattr(broker, '_refresh_session_if_stale', lambda: None)
     asyncio.run(broker._call("positions", method="get"))
     assert events == ['pace', 'send']
+
+
+_API_KEY = b'\x01' * 32
+
+
+def __test_logins_of_separate_processes_are_a_venue_interval_apart__(paced_clock):
+    """A second process's ``POST /session`` waits out the first one's second."""
+    rest._pace_session_create(_API_KEY)
+    _forget_slots()
+    rest._pace_session_create(_API_KEY)
+    assert paced_clock['waits'] == [pytest.approx(rest._SESSION_CREATE_MIN_INTERVAL_S)]
+
+
+def __test_login_slots_do_not_take_request_slots__(paced_clock):
+    rest._pace_session_create(_API_KEY)
+    rest._pace_request(_KEY)
+    assert paced_clock['waits'] == []
+
+
+def __test_login_posts_the_session_only_after_its_slot__(monkeypatch):
+    """Each attempt, the 429 retry included, takes a slot before its ``POST``."""
+    monkeypatch.setattr(rest, 'encrypt_password', lambda *_args: 'encrypted')
+    events: list[str] = []
+    monkeypatch.setattr(rest, '_pace_session_create', lambda _key: events.append('slot'))
+    posts: list[dict | Exception] = [
+        CapitalComError("API error occured: error.too-many.requests"),
+        {'currentAccountId': '9374'},
+    ]
+
+    class _LoginBroker(CapitalCom):
+        def __call__(self, endpoint: str, *, data: dict | None = None,
+                     method: str = 'post', _level: int = 0) -> dict:
+            events.append(f"{method} {endpoint}")
+            if endpoint == 'session/encryptionKey':
+                return {'encryptionKey': 'key', 'timeStamp': 1}
+            answer = posts.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+    broker = _LoginBroker(config=CapitalComConfig(
+        demo=True, user_email="u@example.com", api_key="k", api_password="p"))
+    broker._perform_session_login()
+    assert events == [
+        'get session/encryptionKey', 'slot', 'post session',
+        'get session/encryptionKey', 'slot', 'post session',
+    ]
+    assert broker.account_id == 'capitalcom-demo-9374'

@@ -89,15 +89,16 @@ _SESSION_REFRESH_SAFETY_S = 5 * 60
 # stay well below the engine's 30s execute timeout.
 _READ_DEADLINE_S = 20.0
 # Capital.com permits one ``POST /session`` per second per API key. Broker and
-# provider instances can start concurrently in one process, so their instance
-# locks are insufficient: coordinate bootstrap POSTs across all instances that
-# share a key. The transport still gets one bounded retry because another
-# process may have consumed the venue slot immediately before this process.
+# provider instances start concurrently in one process, and separate processes
+# log in with the same key back to back (a bot restart, a history download, a
+# reconcile check), so every ``POST /session`` of every process on the host
+# takes a start slot from one slot file per key, spaced by the venue's
+# interval. The transport still gets one bounded retry because a login from
+# another host may have consumed the venue slot.
 _SESSION_CREATE_MIN_INTERVAL_S = 1.0
 _SESSION_CREATE_RETRY_COUNT = 1
 _SESSION_CREATE_GUARD = threading.Lock()
 _SESSION_CREATE_LOCKS: dict[bytes, threading.Lock] = {}
-_SESSION_CREATE_LAST_POST: dict[bytes, float] = {}
 _ACCOUNT_WRITE_GUARD = threading.Lock()
 _ACCOUNT_WRITE_LOCKS: dict[bytes, threading.Lock] = {}
 # One pooled HTTP client carries every REST call of the process. The
@@ -130,7 +131,7 @@ _REQUEST_MIN_SPACING_S = 0.125
 _REQUEST_SLOT_STALE_S = 60.0
 _REQUEST_SLOT_WIDTH = 32
 _REQUEST_PACE_GUARD = threading.Lock()
-_REQUEST_PACE_SLOTS: dict[bytes, tuple[threading.Lock, int]] = {}
+_REQUEST_PACE_SLOTS: dict[str, tuple[threading.Lock, int]] = {}
 
 
 def _request_pace_key(user_email: str, api_key: str) -> bytes:
@@ -139,22 +140,20 @@ def _request_pace_key(user_email: str, api_key: str) -> bytes:
     return hashlib.sha256(identity.encode('utf-8')).digest()
 
 
-def _request_pace_slot(pace_key: bytes) -> tuple[threading.Lock, int]:
-    """The thread lock and slot-file descriptor shared by every request of one user."""
+def _pace_slot(name: str) -> tuple[threading.Lock, int]:
+    """The thread lock and slot-file descriptor shared by every caller of one slot."""
     with _REQUEST_PACE_GUARD:
-        slot = _REQUEST_PACE_SLOTS.get(pace_key)
+        slot = _REQUEST_PACE_SLOTS.get(name)
         if slot is None:
-            path = Path.home() / '.pynecore' / 'locks' / (
-                f"capitalcom-requests-{pace_key.hex()}.slot"
-            )
+            path = Path.home() / '.pynecore' / 'locks' / f"{name}.slot"
             path.parent.mkdir(parents=True, exist_ok=True)
             slot = (threading.Lock(), os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
-            _REQUEST_PACE_SLOTS[pace_key] = slot
+            _REQUEST_PACE_SLOTS[name] = slot
         return slot
 
 
-def _pace_request(pace_key: bytes) -> None:
-    """Wait for this user's next request slot across all processes on the host.
+def _take_slot(name: str, spacing: float) -> None:
+    """Wait for the next start slot of ``name`` across all processes on the host.
 
     The slot is reserved under the lock and waited for outside it, so
     concurrent callers queue up one spacing apart instead of holding the
@@ -162,7 +161,7 @@ def _pace_request(pace_key: bytes) -> None:
     """
     import fcntl
 
-    thread_lock, descriptor = _request_pace_slot(pace_key)
+    thread_lock, descriptor = _pace_slot(name)
     with thread_lock:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
         try:
@@ -176,13 +175,23 @@ def _pace_request(pace_key: bytes) -> None:
             start = max(now, reserved)
             os.pwrite(
                 descriptor,
-                repr(start + _REQUEST_MIN_SPACING_S).encode('ascii').ljust(_REQUEST_SLOT_WIDTH),
+                repr(start + spacing).encode('ascii').ljust(_REQUEST_SLOT_WIDTH),
                 0,
             )
         finally:
             fcntl.flock(descriptor, fcntl.LOCK_UN)
     if start > now:
         sleep(start - now)
+
+
+def _pace_request(pace_key: bytes) -> None:
+    """Wait for this user's next request slot across all processes on the host."""
+    _take_slot(f"capitalcom-requests-{pace_key.hex()}", _REQUEST_MIN_SPACING_S)
+
+
+def _pace_session_create(key_fingerprint: bytes) -> None:
+    """Wait for this API key's next ``POST /session`` slot across all processes."""
+    _take_slot(f"capitalcom-sessions-{key_fingerprint.hex()}", _SESSION_CREATE_MIN_INTERVAL_S)
 
 
 @contextmanager
@@ -508,20 +517,13 @@ class _RestSessionMixin(_CapitalComBase, ABC):
 
         with bootstrap_lock:
             for attempt in range(_SESSION_CREATE_RETRY_COUNT + 1):
-                elapsed = monotonic() - _SESSION_CREATE_LAST_POST.get(
-                    key_fingerprint, float('-inf'),
-                )
-                delay = _SESSION_CREATE_MIN_INTERVAL_S - elapsed
-                if delay > 0.0:
-                    sleep(delay)
-
                 res: dict = self('session/encryptionKey', method='get')
                 encryption_key = res['encryptionKey']
                 timestamp = res['timeStamp']
                 password = encrypt_password(
                     self._capital_config.api_password, encryption_key, timestamp,
                 )
-                _SESSION_CREATE_LAST_POST[key_fingerprint] = monotonic()
+                _pace_session_create(key_fingerprint)
                 try:
                     session_data = self('session', data=dict(
                         encryptedPassword=True,
