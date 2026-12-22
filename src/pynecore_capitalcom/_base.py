@@ -542,6 +542,11 @@ class _CapitalComBase(BrokerPlugin[CapitalComConfig], ABC):
     # book alone judged absent, already logged and audited as such (see
     # ``recovery.py``, ``_inherited_submission_verdict``).
     _absent_without_history_reported: set[str]
+    # Fills of closes an earlier process journaled and the engine holds no
+    # receipt of, delivered flagged ``journaled_before_restart`` ahead of
+    # every other event of the stream (see ``recovery.py``,
+    # ``_queue_restart_held_closes``).
+    _restart_held_closes: list[OrderEvent]
     # Take-overs stamped ``take_over_unproven`` that a recovery pass already
     # reported as held (see ``recovery.py``, ``_hold_unproven_take_over``).
     _take_over_held_reported: set[str]

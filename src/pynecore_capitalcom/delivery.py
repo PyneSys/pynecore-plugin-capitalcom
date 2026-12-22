@@ -34,7 +34,10 @@ Two functions decide, every other path asks them:
   owed fill unbooked. A fill older than the venue's maximum lookback can no
   longer be read and owes nothing; the terminal verdicts then decide as
   before. The startup retirement of a vanished deal settles the queue: the
-  engine adopts the venue's book at startup, so it owes the engine nothing.
+  engine adopts the venue's book at startup, and the startup pass hands the
+  deal's own closes it reads to the engine as fills journaled before the
+  restart
+  (:meth:`~pynecore_capitalcom.recovery._RecoveryMixin._account_downtime_closes`).
   A cancel never retires a working-order row whose execution was already
   read (:func:`entry_executed`): its 404 is the execution.
 

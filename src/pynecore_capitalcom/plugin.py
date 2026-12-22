@@ -23,6 +23,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
+from pynecore.core.broker.models import OrderEvent
 from pynecore.core.broker.parked_dispatch import ParkedDispatchResolver
 from pynecore.core.broker.protection_guard import ProtectionLevels
 from pynecore.types.ohlcv import OHLCV
@@ -324,5 +325,6 @@ class CapitalCom(
         self._inherited_surplus_reported: set[frozenset[str]] = set()
         self._inherited_surplus_rows: set[str] = set()
         self._absent_without_history_reported: set[str] = set()
+        self._restart_held_closes: list[OrderEvent] = []
         self._take_over_held_reported: set[str] = set()
         self._take_over_dispatch_held_reported: set[tuple[str, str]] = set()

@@ -245,7 +245,18 @@ class _ActivityMixin(_CapitalComBase, ABC):
         positions snapshot bid/offer. The bot's own repairs of its troubles
         (:mod:`~pynecore_capitalcom.order_history`) run last, against the
         same snapshot.
+
+        Ahead of every read, the closes an earlier process journaled and the
+        engine holds no receipt of go out, flagged
+        ``journaled_before_restart``
+        (:meth:`~pynecore_capitalcom.recovery._RecoveryMixin._queue_restart_held_closes`).
+        Each leaves the queue only once the consumer resumes the stream after
+        it, so a stream abandoned at that yield delivers it again; the
+        engine takes a fill id once.
         """
+        while self._restart_held_closes:
+            yield self._restart_held_closes[0]
+            self._restart_held_closes.pop(0)
         # Bump *before* fetching the snapshots so any defer-stamp written
         # by :meth:`_process_activity` is keyed to the snapshot that
         # caused the defer; :meth:`_reconcile_snapshot` then refuses to
@@ -2572,7 +2583,10 @@ class _ActivityMixin(_CapitalComBase, ABC):
         fill (:func:`~pynecore_capitalcom.delivery.delivery_pending`), so what
         it settles at runtime is only what the venue no longer serves. The
         startup retirement of a vanished deal settles whatever is queued: the
-        engine adopts the venue's book then.
+        engine adopts the venue's book then, and the startup pass hands the
+        deal's own closes it reads to the engine as fills journaled before the
+        restart
+        (:meth:`~pynecore_capitalcom.recovery._RecoveryMixin._account_downtime_closes`).
 
         :param row: The position row whose deal is gone.
         """

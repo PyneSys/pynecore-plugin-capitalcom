@@ -487,6 +487,14 @@ EXTERNAL_REDUCTION_VERDICTS = frozenset({
     CLOSE_VERDICT_FOREIGN, CLOSE_VERDICT_DEALER, CLOSE_VERDICT_VENUE,
 })
 
+#: Event kind of the durable record of a close of an own position that no
+#: earlier process delivered: the startup pass writes it in the transaction
+#: that judges the close, and every fresh start delivers its fill to the
+#: engine, flagged
+#: :attr:`~pynecore.core.broker.models.OrderEvent.journaled_before_restart`,
+#: until the engine holds its receipt.
+STARTUP_CLOSE_FILL_EVENT = 'startup_close_fill'
+
 #: Who made an activity, by its ``source`` (:func:`_activity_actor`).
 ACTOR_CLIENT = 'client'
 ACTOR_DEALER = 'dealer'

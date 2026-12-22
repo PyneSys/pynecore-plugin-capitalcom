@@ -29,12 +29,18 @@ non-terminal row:
   someone else's trading on the epic, reported as an external intervention.
   None of these stops the process or waits without an end.
 
+* ``_account_downtime_closes`` / ``_queue_restart_held_closes`` — the closes
+  of own positions no earlier process processed: judged, folded into the
+  journal, and the run's own, the venue's and the dealing desk's recorded and
+  delivered to the engine flagged ``journaled_before_restart`` at every start
+  until the engine holds their receipt.
+
 Bracket leg ``disposition_unknown`` rows are NOT handled here — they
 are owned by ``_reconcile_snapshot``'s ``_resolve_bracket_leg_disposition``
 since the resolution depends on the parent position's live state.
 
 State touched: BrokerStore through ``self.store_ctx``,
-``_activity_cursor`` (rebuilt).
+``_activity_cursor`` (rebuilt), ``_restart_held_closes`` (filled).
 """
 import logging
 import math
@@ -51,7 +57,13 @@ from pynecore.core.broker.exceptions import (
     ExchangeConnectionError,
     ExchangeRateLimitError,
 )
-from pynecore.core.broker.models import LegType
+from pynecore.core.broker.models import (
+    ExchangeOrder,
+    LegType,
+    OrderEvent,
+    OrderStatus,
+    OrderType,
+)
 from pynecore.core.broker.journal import (
     DispatchJournal,
     EntryDispatchHooks,
@@ -78,7 +90,9 @@ from .delivery import book_fill, entry_executed, entry_pending_since, is_deliver
 from .exceptions import CapitalComError, OrderNotFoundError
 from .foreign import _UNCONFIRMED_ENTRY_SKEW_S
 from .helpers import (
+    CLOSE_VERDICT_DEALER,
     CLOSE_VERDICT_FOREIGN,
+    CLOSE_VERDICT_OWN,
     CLOSE_VERDICT_VENUE,
     EXTERNAL_REDUCTION_VERDICTS,
     EXTRAS_KEY_CANCEL_REQUESTED,
@@ -86,6 +100,7 @@ from .helpers import (
     EXTRAS_KEY_NETTED_RESIDUAL_PENDING,
     EXTRAS_KEY_ORDER_LEVEL,
     EXTRAS_KEY_TAKE_OVER_UNPROVEN,
+    STARTUP_CLOSE_FILL_EVENT,
     _ACTIVITY_LAG_S,
     _ACTIVITY_MAX_PERIOD_S,
     _confirm_verdict,
@@ -388,6 +403,107 @@ _CLOSE_LEG_TYPES = frozenset({
 #: ``WORKING_ORDER`` activity statuses that end a resting order.
 _WORKING_ORDER_ENDS = frozenset({'CANCELLED', 'DELETED', 'EXPIRED', 'REJECTED', 'EXECUTED'})
 
+#: Close verdicts whose fill is the run's own and goes to the engine after a
+#: restart: an own close, the venue's (a bracket leg, a close-out, a
+#: venue-side close) and the dealing desk's. Someone else's close is reported
+#: instead, and a close only an own netting order explains, or one still
+#: waiting for that verdict, is not delivered.
+_RESTART_HELD_CLOSE_VERDICTS = frozenset({
+    CLOSE_VERDICT_OWN, CLOSE_VERDICT_VENUE, CLOSE_VERDICT_DEALER,
+})
+
+
+def _restart_held_close_record(event: OrderEvent, activity_ts: float, verdict: str) -> dict:
+    """The payload of a :data:`~pynecore_capitalcom.helpers.STARTUP_CLOSE_FILL_EVENT` record.
+
+    Everything :func:`_restart_held_close_event` needs to build the close's
+    fill again in a later process: the fill as the poll builds it
+    (:meth:`~pynecore_capitalcom.activity._ActivityMixin._activity_to_event`),
+    dated at the close's venue time.
+
+    :param event: The close's fill event.
+    :param activity_ts: The close activity's venue time (epoch seconds),
+        ``0.0`` when unreadable: the record is dated now then.
+    :param verdict: Who closed it (``CLOSE_VERDICT_*``), for the audit.
+    """
+    order = event.order
+    return {
+        'fill_id': event.fill_id,
+        'timestamp': activity_ts if activity_ts > 0.0 else epoch_time(),
+        'side': order.side,
+        'order_type': order.order_type.value,
+        'qty': order.qty,
+        'fill_qty': event.fill_qty,
+        'journal_fill_qty': event.journal_fill_qty,
+        'fill_price': event.fill_price,
+        'reduce_only': order.reduce_only,
+        'client_order_id': order.client_order_id,
+        'pine_id': event.pine_id,
+        'from_entry': event.from_entry,
+        'leg_type': event.leg_type.value if event.leg_type is not None else None,
+        'verdict': verdict,
+    }
+
+
+def _restart_held_close_event(
+        order_id: str | None, symbol: str, payload: Mapping,
+) -> OrderEvent | None:
+    """The fill of a recorded close (:func:`_restart_held_close_record`), flagged for the engine.
+
+    :param order_id: The record's ``exchange_order_id``: the closed deal.
+    :param symbol: The run's symbol.
+    :param payload: The record's payload.
+    :return: The fill flagged
+        :attr:`~OrderEvent.journaled_before_restart`,
+        ``None`` for a record that names no fill id, quantity, price or close
+        leg.
+    """
+    fill_id = str(payload.get('fill_id') or '')
+    fill_qty = _wire_float(payload.get('fill_qty'), finite=True)
+    price = _wire_float(payload.get('fill_price'), finite=True)
+    timestamp = _wire_float(payload.get('timestamp'), finite=True)
+    try:
+        leg_type = LegType(payload.get('leg_type'))
+        order_type = OrderType(payload.get('order_type'))
+    except ValueError:
+        return None
+    if (not fill_id or fill_qty is None or fill_qty <= 0.0 or price is None or price <= 0.0
+            or leg_type not in _CLOSE_LEG_TYPES):
+        return None
+    when = timestamp if timestamp is not None and timestamp > 0.0 else epoch_time()
+    qty = _wire_float(payload.get('qty'), finite=True) or fill_qty
+    journal_qty = _wire_float(payload.get('journal_fill_qty'), finite=True)
+    return OrderEvent(
+        order=ExchangeOrder(
+            id=order_id or '',
+            symbol=symbol,
+            side=str(payload.get('side') or ''),
+            order_type=order_type,
+            qty=qty,
+            filled_qty=fill_qty,
+            remaining_qty=max(0.0, qty - fill_qty),
+            price=None,
+            stop_price=None,
+            average_fill_price=price,
+            status=OrderStatus.FILLED,
+            timestamp=when,
+            fee=0.0,
+            fee_currency='',
+            reduce_only=bool(payload.get('reduce_only')),
+            client_order_id=str(payload.get('client_order_id') or '') or None,
+        ),
+        event_type='filled',
+        fill_price=price,
+        fill_qty=fill_qty,
+        journal_fill_qty=fill_qty if journal_qty is None else journal_qty,
+        timestamp=when,
+        pine_id=str(payload.get('pine_id') or '') or None,
+        from_entry=str(payload.get('from_entry') or '') or None,
+        leg_type=leg_type,
+        fill_id=fill_id,
+        journaled_before_restart=True,
+    )
+
 
 class _RecoveryMixin(_CapitalComBase, ABC):
     """Restart recovery mix-in — replays cursor + in-flight rows at connect."""
@@ -595,9 +711,11 @@ class _RecoveryMixin(_CapitalComBase, ABC):
 
         # A fresh process: closes of own positions the previous process never
         # processed (it was stopped, or they came while it was down) are
-        # already part of the venue size the engine adopts. They are judged
-        # here — someone else's close is reported — and never replayed as
-        # fills.
+        # already part of the venue size the engine adopts, so the poll never
+        # books them. They are judged here: someone else's close is reported,
+        # and the run's own, the venue's and the dealing desk's are recorded
+        # for the engine, which still holds the trades they closed
+        # (:meth:`_queue_restart_held_closes`).
         closed_deals: set[str] = set()
         reports: list[tuple['OrderRow', dict]] = []
         if self._connection_generation == 0:
@@ -642,6 +760,7 @@ class _RecoveryMixin(_CapitalComBase, ABC):
             # deals on the epic were already logged by this process.
             return
 
+        self._queue_restart_held_closes()
         self._stamp_surviving_entry_fills(pos_by_deal_id)
 
         # A live deal on the epic that no row of this run tracks is not the
@@ -1154,15 +1273,26 @@ class _RecoveryMixin(_CapitalComBase, ABC):
         A fresh process adopts the venue's net size, which already holds every
         close that happened before its ``/positions`` read: a close the
         previous process never processed — it came while the bot was down, or
-        just before it stopped — must not be booked again as a fill. Each
+        just before it stopped — must not move the engine's book again. Each
         such close of a live own position row is attributed like a close the
-        poll sees (:meth:`_attribute_close_activity`), recorded as processed
+        poll sees (:meth:`~_InterventionMixin._attribute_close_activity`), recorded as processed
         and as booked on its row, and someone else's close is returned for
-        reporting. A position gone from the venue counts every close. The
-        closes of a live deal whose entry has booked no exposure yet (a held
-        partly netted entry, or an entry deferred for its price with an empty
-        exposure cursor) are left to the poll, which books them behind the
-        entry. A
+        reporting. The strategy statistics the engine restored still hold the
+        trades the close ended, so in the same transaction an own close, the
+        venue's or the dealing desk's (:data:`_RESTART_HELD_CLOSE_VERDICTS`)
+        is recorded for the engine
+        (:data:`~pynecore_capitalcom.helpers.STARTUP_CLOSE_FILL_EVENT`) when
+        its fill is priced and its entry is booked, and every start delivers
+        that record flagged ``journaled_before_restart`` until the engine has
+        its receipt (:meth:`_queue_restart_held_closes`). The close of an
+        entry whose exposure cursor is empty, or that is still queued for its
+        price or held as partly netted, is not: the engine never took that
+        entry, so no trade it restored is the close's.
+
+        A position gone from the venue counts every close. The closes of a
+        live deal whose entry has booked no exposure yet (a held partly netted
+        entry, or an entry deferred for its price with an empty exposure
+        cursor) are left to the poll, which books them behind the entry. A
         position still on it counts, oldest first, the closes its snapshot
         size already holds: those that fit the gap between the run's exposure
         cursor and that size, and those dated before the snapshot read. The
@@ -1170,7 +1300,7 @@ class _RecoveryMixin(_CapitalComBase, ABC):
         before the read, so a close made just before the start would
         otherwise be booked again on top of the adopted size. An own partial
         close whose exposure an earlier process already took off the cursor
-        (:meth:`_own_close_cursor_retired`) counts whatever the snapshot
+        (:meth:`~_InterventionMixin._own_close_cursor_retired`) counts whatever the snapshot
         shows: the engine adopts the venue size clamped to that cursor, which
         no longer holds the close, so the close never takes from the gap. A
         close an earlier process already booked (a copy the venue re-issued
@@ -1205,6 +1335,9 @@ class _RecoveryMixin(_CapitalComBase, ABC):
                 continue
             present = deal_id in pos_by_deal_id
             extras = row.extras or {}
+            entry_booked = (row.filled_qty > 0.0
+                            and extras.get(EXTRAS_KEY_NETTED_RESIDUAL_PENDING) is None
+                            and entry_pending_since(extras) is None)
             if present and (extras.get(EXTRAS_KEY_NETTED_RESIDUAL_PENDING) is not None
                             or (row.filled_qty <= 0.0
                                 and entry_pending_since(extras) is not None)):
@@ -1301,10 +1434,63 @@ class _RecoveryMixin(_CapitalComBase, ABC):
                              'size': size, 'verdict': verdict, 'deal_present': present,
                              'remaining_exposure': remaining},
                 )
+                if (entry_booked and verdict in _RESTART_HELD_CLOSE_VERDICTS
+                        and (event.fill_price or 0.0) > 0.0 and size > 0.0):
+                    store_ctx.log_event(
+                        STARTUP_CLOSE_FILL_EVENT,
+                        client_order_id=row.client_order_id,
+                        exchange_order_id=deal_id,
+                        payload=_restart_held_close_record(event, activity_ts, verdict),
+                    )
             cursor.seen_fingerprints[fingerprint] = date_utc
             if verdict == CLOSE_VERDICT_FOREIGN:
                 reports.append((fresh, activity))
         return closed_deals, reports
+
+    def _queue_restart_held_closes(self) -> None:
+        """Queue the recorded closes the engine holds no receipt of, for the order stream.
+
+        A close of an own position an earlier process never delivered is
+        recorded by the startup pass that judges it
+        (:data:`~pynecore_capitalcom.helpers.STARTUP_CLOSE_FILL_EVENT`, written
+        by :meth:`_account_downtime_closes` in the transaction that consumes
+        the activity), so no later poll reads it again. The venue size this
+        process's engine adopts holds the close, but the strategy statistics
+        it restored still hold the trades the close ended. Each recorded fill
+        is therefore delivered flagged
+        :attr:`~OrderEvent.journaled_before_restart`
+        while
+        :meth:`~pynecore.core.broker.storage.RunContext.fill_delivered` is
+        ``False`` for it: the engine records its receipt, closes the restored
+        trades the venue no longer holds at the fill's price and moves no
+        position. A process that ends before the engine took it leaves the
+        record without a receipt, so the next start delivers it again; once
+        the receipt exists no start does. The order stream yields the queue
+        ahead of every read of its poll
+        (:meth:`~pynecore_capitalcom.activity._ActivityMixin._poll_once`).
+        """
+        store_ctx = self.store_ctx
+        if store_ctx is None:
+            return
+        queued = {event.fill_id for event in self._restart_held_closes}
+        symbol = self.symbol or ''
+        for _ik, coid, order_id, payload in store_ctx.iter_events_by_kind_for_run_id(
+                STARTUP_CLOSE_FILL_EVENT):
+            event = _restart_held_close_event(order_id, symbol, payload)
+            if event is None:
+                logger.warning("startup close record of deal %s (row %s) names no deliverable "
+                               "fill: %s", order_id, coid, payload)
+                continue
+            if event.fill_id in queued or store_ctx.fill_delivered(event.fill_id or ''):
+                continue
+            queued.add(event.fill_id)
+            self._restart_held_closes.append(event)
+            broker_info(
+                "startup: %s close of deal %s (%s %s @ %s, verdict %s) closed while no "
+                "process ran; the engine gets it as a fill journaled before the restart",
+                event.leg_type, order_id, event.order.side, event.fill_qty, event.fill_price,
+                payload.get('verdict'),
+            )
 
     def _note_untracked_positions_at_startup(self, positions_resp: Mapping) -> None:
         """Log every live deal on the run's epic that no row of this run tracks.
