@@ -966,13 +966,9 @@ def _extract_numeric_value(exc: CapitalComError) -> float:
     """Pull the trailing numeric ``X`` out of Capital.com's
     ``error.invalid.<leg>.<bound>: X`` messages.
 
-    Stop-distance / take-profit-distance rejects (``minvalue``) follow
-    the pattern ``error.invalid.stoploss.minvalue: 0.00050`` — the
-    trailing value is the dynamic *distance* minimum. Maxvalue rejects
-    (``maxvalue``) use the same shape but the trailing value is an
-    *absolute price level* the bracket level cannot cross. The parser
-    is identical for both — the *meaning* of the value differs by
-    error code, which the typed exception captures.
+    The trailing value is an *absolute price level* for both bounds: the
+    lowest (``minvalue``) or the highest (``maxvalue``) level the venue
+    accepts for that leg, e.g. ``error.invalid.stoploss.minvalue: 49201.85``.
 
     Returns ``0.0`` on parse failure so the caller gets a defined
     value without a raise — the typed exception is already the

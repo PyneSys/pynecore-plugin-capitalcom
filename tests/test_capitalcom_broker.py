@@ -507,8 +507,10 @@ from pynecore.core.broker.models import (  # noqa: E402
 from pynecore_capitalcom import (  # noqa: E402
     InvalidStopDistanceError,
     InvalidStopMaxValueError,
+    InvalidStopMinValueError,
     InvalidTakeProfitDistanceError,
     InvalidTakeProfitMaxValueError,
+    InvalidTakeProfitMinValueError,
     OrderNotFoundError,
 )
 
@@ -4168,14 +4170,19 @@ def __test_missing_pending_tracker_ignore_policy_suppresses__(tmp_path):
     store.close()
 
 
-def __test_map_exception_invalid_stop_distance_carries_min_value__():
+@pytest.mark.parametrize('leg, expected', [
+    ('stoploss', InvalidStopMinValueError),
+    ('takeprofit', InvalidTakeProfitMinValueError),
+])
+def __test_map_exception_minvalue_carries_the_price_boundary__(leg, expected):
+    """A ``minvalue`` refusal names an absolute price, never a distance."""
     broker = _FakeBroker(config=_make_config())
-    err = CapitalComError(
-        "API error occured: error.invalid.stoploss.minvalue: 0.00050",
-    )
-    mapped = broker._map_exception(err)
-    assert isinstance(mapped, InvalidStopDistanceError)
-    assert abs(mapped.min_distance - 0.00050) < 1e-9
+    mapped = broker._map_exception(CapitalComError(
+        f"API error occured: error.invalid.{leg}.minvalue: 49201.85",
+    ))
+    assert isinstance(mapped, expected)
+    assert mapped.min_value == 49201.85
+    assert mapped.level_crossed is False
 
 
 def __test_map_exception_invalid_stop_maxvalue_carries_max_value__():
@@ -4922,6 +4929,55 @@ def __test_execute_exit_bracket_attach_maxvalue_reject_is_level_crossed__(tmp_pa
     assert isinstance(exc.value.__cause__, InvalidStopMaxValueError)
     assert exc.value.level_crossed is True
     assert exc.value.position_deal_id == 'deal-L'
+    store.close()
+
+
+@pytest.mark.parametrize('path', ['attach', 'modify', 'amend'])
+@pytest.mark.parametrize('leg, level, crossed', [
+    ('stoploss', 1.17600, True),
+    ('stoploss', 1.17615, False),
+    ('takeprofit', 1.17600, True),
+    ('takeprofit', 1.17615, False),
+])
+def __test_minvalue_reject_is_judged_against_the_quote__(tmp_path, path, leg, level, crossed):
+    """A refused level is crossed only at or below the quote, not inside the minimum distance.
+
+    The boundary 1.17620 less the 0.0001 minimum puts the quote at 1.17610.
+    """
+    stop = leg == 'stoploss'
+    side, exit_side = ('sell', 'buy') if stop else ('buy', 'sell')
+    broker, store, ctx = _make_broker(tmp_path, responses={
+        ('error', 'positions/deal-P', 'put'): _FakeBroker(
+            config=_make_config(),
+        )._map_exception(CapitalComError(
+            f"API error occured: error.invalid.{leg}.minvalue: 1.17620",
+        )),
+    })
+    ctx.upsert_order(
+        'coid-entry', symbol='EURUSD', side=side, qty=1.0,
+        state='confirmed', pine_entry_id='P', exchange_order_id='deal-P',
+        extras={'kind': 'position', 'confirm_level': 1.17500},
+    )
+
+    def envelope(price: float) -> DispatchEnvelope:
+        return DispatchEnvelope(intent=ExitIntent(
+            pine_id='Br', from_entry='P', symbol='EURUSD', side=exit_side, qty=1.0,
+            sl_price=price if stop else None, tp_price=None if stop else price,
+        ), run_tag='test', bar_ts_ms=1700000000000)
+
+    with pytest.raises(ExchangeOrderRejectedError) as exc:
+        if path == 'attach':
+            asyncio.run(broker.execute_exit(envelope(level)))
+        elif path == 'modify':
+            asyncio.run(broker.modify_exit(envelope(1.19000), envelope(level)))
+        else:
+            asyncio.run(broker.amend_bracket(
+                'EURUSD', 'deal-P', side=exit_side, tp_price=None if stop else level,
+                sl_price=level if stop else None, trail_offset=None, qty=1.0, coid='c1',
+            ))
+    assert any(call[0] == 'positions/deal-P' for call in broker._calls)
+    assert isinstance(exc.value, BracketAttachAfterFillRejectedError) is (path == 'attach')
+    assert exc.value.level_crossed is crossed
     store.close()
 
 

@@ -15,7 +15,8 @@ replay on restart).
 """
 import sqlite3
 from abc import ABC
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
 from time import time as epoch_time
 from typing import TYPE_CHECKING, Callable, cast
@@ -86,7 +87,9 @@ from .exceptions import (
     CapitalComError,
     ForeignDealBlocksWriteError,
     InvalidStopDistanceError,
+    InvalidStopMinValueError,
     InvalidTakeProfitDistanceError,
+    InvalidTakeProfitMinValueError,
     OrderNotFoundError,
     PositionSnapshotUnavailableError,
 )
@@ -170,6 +173,28 @@ class _ExecutionMixin(_CapitalComBase, ABC):
         if position_side == 'buy':
             return above if stop else below
         return below if stop else above
+
+    @staticmethod
+    @contextmanager
+    def _minimum_reject_judged(rules: _InstrumentRules, body: dict) -> Iterator[None]:
+        """Set ``level_crossed`` on the venue's ``minvalue`` refusal of a bracket PUT.
+
+        The boundary the refusal names is the quote plus the instrument's
+        minimum distance. A level at or below the quote itself has been traded
+        through, one between the quote and the boundary is only too close.
+
+        :param rules: The instrument's dealing rules, for the minimum distance.
+        :param body: The bracket PUT body whose levels the venue judged.
+        """
+        try:
+            yield
+        except (InvalidStopMinValueError, InvalidTakeProfitMinValueError) as exc:
+            level = body.get(
+                'stopLevel' if isinstance(exc, InvalidStopMinValueError) else 'profitLevel',
+            )
+            quote = exc.min_value - rules.min_bracket_distance_at(exc.min_value)
+            exc.level_crossed = level is not None and level <= quote
+            raise
 
     @staticmethod
     def _same_level(held: float | None, level: float, tick: float) -> bool:
@@ -864,9 +889,10 @@ class _ExecutionMixin(_CapitalComBase, ABC):
         # carries afterwards.
         with self._protection_write(leg_id, body) as protection:
             try:
-                resp = await protection.send(self._call(
-                    f'positions/{leg_id}', data=body, method='put',
-                ))
+                with self._minimum_reject_judged(rules, body):
+                    resp = await protection.send(self._call(
+                        f'positions/{leg_id}', data=body, method='put',
+                    ))
             except OrderNotFoundError:
                 # Leg vanished between the emulator's fetch and this amend —
                 # the bracket it would carry is moot, and nothing was written.
@@ -1591,8 +1617,8 @@ class _ExecutionMixin(_CapitalComBase, ABC):
         shared = len(targets) > 1
         for target_row in targets:
             legs.extend(await self._attach_bracket_to_deal(
-                envelope, target_row, body=body, trail_pending=trail_pending,
-                shared=shared,
+                envelope, target_row, rules=rules, body=body,
+                trail_pending=trail_pending, shared=shared,
             ))
         return legs
 
@@ -1766,7 +1792,7 @@ class _ExecutionMixin(_CapitalComBase, ABC):
 
     async def _attach_bracket_to_deal(
             self, envelope: DispatchEnvelope, target_row: 'OrderRow', *,
-            body: dict, trail_pending: bool, shared: bool,
+            rules: _InstrumentRules, body: dict, trail_pending: bool, shared: bool,
     ) -> list[ExchangeOrder]:
         """PUT the exit's bracket onto one deal and journal its legs.
 
@@ -1780,6 +1806,7 @@ class _ExecutionMixin(_CapitalComBase, ABC):
 
         :param envelope: The exit dispatch.
         :param target_row: The deal's position row.
+        :param rules: The instrument's dealing rules.
         :param body: The exit's PUT fields.
         :param trail_pending: Whether the trailing stop waits for activation.
         :param shared: Whether the exit spans several deals.
@@ -1922,9 +1949,10 @@ class _ExecutionMixin(_CapitalComBase, ABC):
             # position carries afterwards.
             with self._protection_write(deal_id, body) as protection:
                 try:
-                    resp = await protection.send(
-                        self._put_bracket_with_notfound_retry(target_row, deal_id, body),
-                    )
+                    with self._minimum_reject_judged(rules, body):
+                        resp = await protection.send(
+                            self._put_bracket_with_notfound_retry(target_row, deal_id, body),
+                        )
                 except _PositionDealPending as pending:
                     # Nothing attached: the deal the PUT named cannot be
                     # reached yet. The legs go, and the exit is re-sent next
@@ -1983,8 +2011,8 @@ class _ExecutionMixin(_CapitalComBase, ABC):
                 except (CapitalComError, BrokerError) as exc:
                     # `_call` runs `_map_exception` and re-raises 4xx as
                     # mapped subclasses (`ExchangeOrderRejectedError`,
-                    # `InvalidStopDistanceError`, `InvalidStopMaxValueError`,
-                    # `InvalidTakeProfitDistanceError`,
+                    # `InvalidStopMinValueError`, `InvalidStopMaxValueError`,
+                    # `InvalidTakeProfitMinValueError`,
                     # `InvalidTakeProfitMaxValueError`, `OrderNotFoundError`,
                     # `InsufficientMarginError`, `ExchangeRateLimitError`,
                     # `AuthenticationError`). All of these mean the PUT did
@@ -3761,21 +3789,22 @@ class _ExecutionMixin(_CapitalComBase, ABC):
                 )
             journal = DispatchJournal(self.store_ctx)
             try:
-                return await journal.run_modify_exit(
-                    coid=coid,
-                    target_coid=target_row.client_order_id,
-                    target_row=target_row,
-                    old_intent=old_i,
-                    new_intent=new_i,
-                    qty=target_row.qty,
-                    hooks=hooks,
-                    audit_payload={'pine_id': new_i.pine_id,
-                                   'from_entry': new_i.from_entry,
-                                   'tp_coid': effective_tp_coid,
-                                   'sl_coid': effective_sl_coid,
-                                   'envelope_tp_coid': tp_coid,
-                                   'envelope_sl_coid': sl_coid},
-                )
+                with self._minimum_reject_judged(rules, body):
+                    return await journal.run_modify_exit(
+                        coid=coid,
+                        target_coid=target_row.client_order_id,
+                        target_row=target_row,
+                        old_intent=old_i,
+                        new_intent=new_i,
+                        qty=target_row.qty,
+                        hooks=hooks,
+                        audit_payload={'pine_id': new_i.pine_id,
+                                       'from_entry': new_i.from_entry,
+                                       'tp_coid': effective_tp_coid,
+                                       'sl_coid': effective_sl_coid,
+                                       'envelope_tp_coid': tp_coid,
+                                       'envelope_sl_coid': sl_coid},
+                    )
             except OrderDispositionUnknownError as unknown:
                 # A journal write the Core makes after the PUT failed (the
                 # ``dealReference``, or the park of an ambiguous PUT): the

@@ -45,10 +45,10 @@ from .exceptions import (
     CapitalComTransportError,
     ForeignDealBlocksWriteError,
     HistoricalPricesNotFoundError,
-    InvalidStopDistanceError,
     InvalidStopMaxValueError,
-    InvalidTakeProfitDistanceError,
+    InvalidStopMinValueError,
     InvalidTakeProfitMaxValueError,
+    InvalidTakeProfitMinValueError,
     OrderNotFoundError,
     PositionSnapshotUnavailableError,
 )
@@ -929,9 +929,9 @@ class _RestSessionMixin(_CapitalComBase, ABC):
           modify downgrade to noop, recovery falls back to snapshot.
         * ``error.invalid.stoploss.minvalue: X`` /
           ``error.invalid.takeprofit.minvalue: X`` →
-          :class:`InvalidStopDistanceError` /
-          :class:`InvalidTakeProfitDistanceError` carrying the dynamic
-          minimum so the strategy can re-size without another round-trip.
+          :class:`InvalidStopMinValueError` /
+          :class:`InvalidTakeProfitMinValueError` carrying the lowest
+          level (price, not distance) the exchange would have accepted.
         * ``error.invalid.stoploss.maxvalue: X`` /
           ``error.invalid.takeprofit.maxvalue: X`` →
           :class:`InvalidStopMaxValueError` /
@@ -945,7 +945,8 @@ class _RestSessionMixin(_CapitalComBase, ABC):
         * Network-layer timeouts / request errors from ``httpx`` →
           :class:`ExchangeConnectionError`; the Order Sync Engine reconnects
           and re-reconciles. Intentionally *not*
-          :class:`OrderDispositionUnknownError`: dispatch-site code maps
+          :class:`~pynecore.core.broker.exceptions.OrderDispositionUnknownError`:
+          dispatch-site code maps
           a mid-flight POST timeout to that one after persist-first,
           where we actually know a dispatch was in-flight.
         """
@@ -966,16 +967,16 @@ class _RestSessionMixin(_CapitalComBase, ABC):
             if code == _NOT_FOUND_DEAL_REF_CODE:
                 return OrderNotFoundError(str(raw), ref_type='deal_reference')
             if code.startswith(_INVALID_STOP_MIN_PREFIX):
-                return InvalidStopDistanceError(
-                    str(raw), min_distance=_extract_numeric_value(raw),
+                return InvalidStopMinValueError(
+                    str(raw), min_value=_extract_numeric_value(raw),
                 )
             if code.startswith(_INVALID_STOP_MAX_PREFIX):
                 return InvalidStopMaxValueError(
                     str(raw), max_value=_extract_numeric_value(raw),
                 )
             if code.startswith(_INVALID_TP_MIN_PREFIX):
-                return InvalidTakeProfitDistanceError(
-                    str(raw), min_distance=_extract_numeric_value(raw),
+                return InvalidTakeProfitMinValueError(
+                    str(raw), min_value=_extract_numeric_value(raw),
                 )
             if code.startswith(_INVALID_TP_MAX_PREFIX):
                 return InvalidTakeProfitMaxValueError(

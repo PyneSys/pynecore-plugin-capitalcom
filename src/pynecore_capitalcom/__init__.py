@@ -4,8 +4,10 @@ from .plugin import (
     CapitalComError,
     InvalidStopDistanceError,
     InvalidStopMaxValueError,
+    InvalidStopMinValueError,
     InvalidTakeProfitDistanceError,
     InvalidTakeProfitMaxValueError,
+    InvalidTakeProfitMinValueError,
     OrderNotFoundError,
 )
 
@@ -15,7 +17,9 @@ __all__ = [
     'CapitalComError',
     'InvalidStopDistanceError',
     'InvalidStopMaxValueError',
+    'InvalidStopMinValueError',
     'InvalidTakeProfitDistanceError',
     'InvalidTakeProfitMaxValueError',
+    'InvalidTakeProfitMinValueError',
     'OrderNotFoundError',
 ]

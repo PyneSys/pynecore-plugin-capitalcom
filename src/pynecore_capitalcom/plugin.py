@@ -36,8 +36,10 @@ from .exceptions import (
     CapitalComError,
     InvalidStopDistanceError,
     InvalidStopMaxValueError,
+    InvalidStopMinValueError,
     InvalidTakeProfitDistanceError,
     InvalidTakeProfitMaxValueError,
+    InvalidTakeProfitMinValueError,
     OrderNotFoundError,
 )
 from .execution import _ExecutionMixin
@@ -75,8 +77,10 @@ __all__ = [
     'CapitalComError',
     'InvalidStopDistanceError',
     'InvalidStopMaxValueError',
+    'InvalidStopMinValueError',
     'InvalidTakeProfitDistanceError',
     'InvalidTakeProfitMaxValueError',
+    'InvalidTakeProfitMinValueError',
     'OrderNotFoundError',
     # Re-exported for backwards compat with tests that import private
     # helpers from this module path:

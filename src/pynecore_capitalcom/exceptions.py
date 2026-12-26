@@ -1,10 +1,12 @@
 """Capital.com–specific exception types.
 
 Layered on top of :mod:`pynecore.core.broker.exceptions` so the risk layer
-can pattern-match on type instead of parsing message strings. The four
-``Invalid*`` types carry the numeric value the exchange returned (a
-distance for ``minvalue``, an absolute price level for ``maxvalue``) so
-callers can re-size or re-place without another round-trip.
+can pattern-match on type instead of parsing message strings. The
+``Invalid*Value`` types carry the boundary the exchange returned (an
+absolute price level, for ``minvalue`` and ``maxvalue`` alike), the
+``Invalid*Distance`` types the minimum distance the plugin's own pre-check
+measured against, so callers can re-size or re-place without another
+round-trip.
 """
 from pynecore.core.broker.exceptions import ExchangeOrderRejectedError
 from pynecore.core.plugin import ProviderError
@@ -60,15 +62,15 @@ class HistoricalPricesNotFoundError(CapitalComError):
 
 
 class InvalidStopDistanceError(ExchangeOrderRejectedError):
-    """Capital.com rejected an order because the requested stop distance is
-    below the instrument's current minimum.
+    """The requested stop is closer to the quote than the instrument's current
+    minimum distance.
 
-    The exchange returns the minimum in the error message; the plugin
-    surfaces it on the exception so the risk layer can size the fallback
-    bracket without re-fetching dealing rules.
+    Raised by the plugin's pre-check, before anything is sent. The venue's own
+    refusal of such a level names a price boundary instead: see
+    :class:`InvalidStopMinValueError` and :class:`InvalidStopMaxValueError`.
 
-    :ivar min_distance: The minimum stop distance (in price units) reported
-        by Capital.com for this instrument at the time of the rejection.
+    :ivar min_distance: The minimum stop distance (in price units) the
+        instrument's dealing rules gave at the time of the check.
         Dynamic — may widen during volatile sessions.
 
     ``level_crossed`` is set when the level also sits on the triggered side
@@ -84,13 +86,13 @@ class InvalidStopDistanceError(ExchangeOrderRejectedError):
 
 
 class InvalidTakeProfitDistanceError(ExchangeOrderRejectedError):
-    """Capital.com rejected an order because the requested take-profit
-    distance is below the instrument's current minimum.
+    """The requested take-profit is closer to the quote than the instrument's
+    current minimum distance.
 
     Twin of :class:`InvalidStopDistanceError` for the profit leg.
 
-    :ivar min_distance: The minimum TP distance (in price units) reported
-        by Capital.com at rejection time.
+    :ivar min_distance: The minimum TP distance (in price units) the
+        instrument's dealing rules gave at the time of the check.
     """
 
     def __init__(
@@ -143,6 +145,46 @@ class InvalidTakeProfitMaxValueError(ExchangeOrderRejectedError):
     def __init__(self, message: str, *, max_value: float) -> None:
         super().__init__(message, level_crossed=True)
         self.max_value = max_value
+
+
+class InvalidStopMinValueError(ExchangeOrderRejectedError):
+    """Capital.com rejected an order because the requested stop level is
+    below the lowest price it accepts.
+
+    The short side's counterpart of :class:`InvalidStopMaxValueError`: a
+    short position's SL must sit above the current ask by the instrument's
+    minimum distance, and ``error.invalid.stoploss.minvalue: <X>`` names that
+    boundary as an absolute price (measured live: a short's SL 49053.75
+    refused with 49201.85 while the ask was 49197).
+
+    The refusal alone does not say whether the market traded through the
+    level or the level is only too close to it, so ``level_crossed`` stays
+    ``False`` until the writer, which knows the level and the minimum
+    distance, has judged it.
+
+    :ivar min_value: The lowest stop level (price, not distance) Capital.com
+        would have accepted at rejection time.
+    """
+
+    def __init__(self, message: str, *, min_value: float) -> None:
+        super().__init__(message)
+        self.min_value = min_value
+
+
+class InvalidTakeProfitMinValueError(ExchangeOrderRejectedError):
+    """Capital.com rejected an order because the requested take-profit level
+    is below the lowest price it accepts.
+
+    Twin of :class:`InvalidStopMinValueError` for the profit leg, where the
+    boundary applies to a long position.
+
+    :ivar min_value: The lowest TP level (price, not distance) Capital.com
+        would have accepted at rejection time.
+    """
+
+    def __init__(self, message: str, *, min_value: float) -> None:
+        super().__init__(message)
+        self.min_value = min_value
 
 
 class ForeignDealBlocksWriteError(ExchangeOrderRejectedError):
