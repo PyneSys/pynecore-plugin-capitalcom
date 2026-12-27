@@ -13,7 +13,9 @@ updates) over a single WS endpoint. This mix-in owns:
 * The listener (``_listen_loop``) that routes WS frames into an
   ``asyncio.Queue`` consumed by ``watch_ohlcv``.
 * The intra-bar synth pipeline (``_synth_from_quote``) so the live
-  spinner sees fresh bid/ask between closed-bar pushes.
+  spinner sees fresh bid/ask between closed-bar pushes. A bar cut by the
+  trading day (:mod:`~.grid`) has no candle on the socket: it starts from
+  the history and grows by the quotes.
 * The closed-bar history query (``backfill_closed_bars``) the framework
   uses to fill every gap of the stream: at startup, after a reconnect and
   for a close the socket missed. The plugin itself recovers no bar; it
@@ -225,6 +227,14 @@ class _StreamingMixin(_CapitalComBase, ABC):
 
     # --- LiveProviderPlugin (WebSocket) ------------------------------------
 
+    @override
+    def bar_close_ms(self, open_ms: int, timeframe: str) -> int:
+        """The close of a bar; one cut by the trading day follows its grid."""
+        grid = self.session_grid()
+        if grid is None:
+            return super().bar_close_ms(open_ms, timeframe)
+        return grid.next_open(open_ms)
+
     async def _send(self, destination: str, payload: dict | None = None,
                     correlation_id: str = "1") -> None:
         """Send a JSON message over the WebSocket."""
@@ -238,6 +248,38 @@ class _StreamingMixin(_CapitalComBase, ABC):
             msg["payload"] = payload
         assert self._ws is not None
         await self._ws.send(json.dumps(msg))
+
+    def _quote_bar_open_s(self, timestamp_ms: int) -> int | None:
+        """The opening second of the bar a quote belongs to.
+
+        :param timestamp_ms: The quote's time, Unix milliseconds.
+        :return: ``None`` when no bar takes the quote: the plugin has no timeframe, or
+            the quote came outside the hours the bars are made of.
+        """
+        if self.timeframe is None:
+            return None
+        grid = self.session_grid()
+        if grid is not None:
+            opened = grid.open_of(timestamp_ms)
+            return None if opened is None else opened // 1000
+        timestamp = timestamp_ms // 1000
+        return timestamp - timestamp % int(in_seconds(self.timeframe))
+
+    async def _seed_session_bar(self) -> None:
+        """Start the forming bar of a session grid from what the history has of it.
+
+        Such a bar runs for hours or days, so a stream that started it at its own first
+        quote would lack most of it: the open, the extremes and the volume. The socket
+        cannot give them either, its candles follow the venue's own cut.
+        """
+        grid = await asyncio.to_thread(self.session_grid)
+        if grid is None:
+            return
+        forming = await asyncio.to_thread(self.forming_session_bar, grid, epoch_time() * 1000)
+        if forming is None:
+            return
+        self._last_bar_ohlcv = forming._replace(is_closed=False)
+        self._ws_quote_buckets[forming.timestamp // 1000] = int(forming.volume)
 
     async def _listen_loop(self) -> None:
         """Background task: read WebSocket messages and route them.
@@ -459,27 +501,13 @@ class _StreamingMixin(_CapitalComBase, ABC):
                                 )
                                 self._ws_quote_timestamp_warned = True
                             ts_ms = int(epoch_time() * 1000)
-                        tf_seconds = (int(in_seconds(self.timeframe))
-                                      if self.timeframe is not None
-                                      else 0)
-                        bar_open_s: int | None
-                        cumulative_volume: int
-                        if tf_seconds > 0:
-                            ts_s = int(ts_ms) // 1000
-                            calculated_bar_open_s = ts_s - (ts_s % tf_seconds)
-                            bar_open_s = calculated_bar_open_s
+                        bar_open_s = self._quote_bar_open_s(int(ts_ms))
+                        cumulative_volume = 0
+                        if bar_open_s is not None:
                             cumulative_volume = (
-                                self._ws_quote_buckets.get(
-                                    calculated_bar_open_s,
-                                    0,
-                                ) + 1
+                                self._ws_quote_buckets.get(bar_open_s, 0) + 1
                             )
-                            self._ws_quote_buckets[calculated_bar_open_s] = (
-                                cumulative_volume
-                            )
-                        else:
-                            bar_open_s = None
-                            cumulative_volume = 0
+                            self._ws_quote_buckets[bar_open_s] = cumulative_volume
                         # Route quotes through the same FIFO queue as
                         # bid bars so the volume backfill worker
                         # preserves stream order: a quote that arrives
@@ -1076,6 +1104,11 @@ class _StreamingMixin(_CapitalComBase, ABC):
         :return: Closed bars strictly after ``since_ms``, ascending; the bar
             still forming is never included.
         """
+        grid = await asyncio.to_thread(self.session_grid)
+        if grid is not None:
+            bars = await asyncio.to_thread(
+                self.closed_session_bars, grid, since_ms, epoch_time() * 1000)
+            return [bar._replace(ask=None) for bar in bars]
         payloads = await asyncio.to_thread(
             self._fetch_closed_bar_payloads, since_ms // 1000,
         )
@@ -1167,6 +1200,11 @@ class _StreamingMixin(_CapitalComBase, ABC):
         )
         self._ws_bad_bar_streak = 0
         self._ws_quote_timestamp_warned = False
+        try:
+            await self._seed_session_bar()
+        except BaseException:
+            await self._abort_partial_connect()
+            raise
 
         self._listen_task = asyncio.create_task(self._listen_loop())
         self._ping_task = asyncio.create_task(self._ping_loop())
@@ -1183,12 +1221,15 @@ class _StreamingMixin(_CapitalComBase, ABC):
         # the rest of the process. Roll the partial init back before
         # re-raising so every retry starts from a clean slate.
         try:
-            xchg_tf = self.to_exchange_timeframe(self.timeframe)
-            await self._send("OHLCMarketData.subscribe", {
-                "epics": [self.symbol],
-                "resolutions": [xchg_tf],
-                "type": "classic",
-            }, correlation_id="ohlc_sub")
+            # The socket has no candle of a bar cut by the trading day: the quotes
+            # build it, and the framework takes its close from the history
+            if self.session_grid() is None:
+                xchg_tf = self.to_exchange_timeframe(self.timeframe)
+                await self._send("OHLCMarketData.subscribe", {
+                    "epics": [self.symbol],
+                    "resolutions": [xchg_tf],
+                    "type": "classic",
+                }, correlation_id="ohlc_sub")
 
             await self._send("marketData.subscribe", {
                 "epics": [self.symbol],
@@ -1227,11 +1268,12 @@ class _StreamingMixin(_CapitalComBase, ABC):
         """Unsubscribe, cancel background tasks, and close the WebSocket."""
         if self._ws and self._ws.close_code is None and self.timeframe and self.symbol:
             try:
-                xchg_tf = self.to_exchange_timeframe(self.timeframe)
-                await self._send("OHLCMarketData.unsubscribe", {
-                    "epics": [self.symbol],
-                    "resolutions": [xchg_tf],
-                }, correlation_id="ohlc_unsub")
+                if self.session_grid() is None:
+                    xchg_tf = self.to_exchange_timeframe(self.timeframe)
+                    await self._send("OHLCMarketData.unsubscribe", {
+                        "epics": [self.symbol],
+                        "resolutions": [xchg_tf],
+                    }, correlation_id="ohlc_unsub")
                 await self._send("marketData.unsubscribe", {
                     "epics": [self.symbol],
                 }, correlation_id="market_unsub")
@@ -1509,7 +1551,8 @@ class _StreamingMixin(_CapitalComBase, ABC):
         framework's job (it holds updates of later slots until the awaited one
         is settled), so the feed never loses a slot's intra-bar updates here.
 
-        Returns ``None`` if no OHLC baseline or bid has been received yet, if
+        Returns ``None`` if no OHLC baseline (which a session grid does not
+        need) or bid has been received yet, if
         the quote belongs to a slot the feed has already closed, or if it is a
         late frame of a slot older than the bar already forming — the caller
         then waits for the next event. The snapshot still updates the latest
@@ -1520,25 +1563,27 @@ class _StreamingMixin(_CapitalComBase, ABC):
             self._last_bid = quote.bid
         if quote.ask is not None:
             self._last_ask = quote.ask
-        if self._last_bar_ohlcv is None or quote.bid is None:
+        if quote.bid is None:
             return None
         bar_open_s = quote.bar_open_s
         if bar_open_s is None:
-            # No timeframe to bucket by: the slot this tick belongs to is
-            # unknowable, and guessing it is what corrupts closed bars.
+            # No bar takes this tick, and guessing one is what corrupts closed bars.
+            return None
+        if self._last_bar_ohlcv is None and self.session_grid() is None:
             return None
         if (self._last_bar_timestamp is not None
                 and bar_open_s <= self._last_bar_timestamp):
             # ``_last_bar_timestamp`` holds the open time of the most recent
             # CLOSED bar — this tick is a late frame for a settled slot.
             return None
-        if bar_open_s * 1000 < self._last_bar_ohlcv.timestamp:
+        forming = self._last_bar_ohlcv
+        if forming is not None and bar_open_s * 1000 < forming.timestamp:
             # A later slot is already forming: reopening this older one would
             # make the next tick of the later slot open it afresh, losing the
             # open, high and low it accumulated.
             return None
         new_close = quote.bid
-        if bar_open_s * 1000 != self._last_bar_ohlcv.timestamp:
+        if forming is None or bar_open_s * 1000 != forming.timestamp:
             synth = OHLCV(
                 timestamp=bar_open_s * 1000,
                 open=new_close,
@@ -1550,9 +1595,9 @@ class _StreamingMixin(_CapitalComBase, ABC):
                 is_closed=False,
             )
         else:
-            synth = self._last_bar_ohlcv._replace(
-                high=max(self._last_bar_ohlcv.high, new_close),
-                low=min(self._last_bar_ohlcv.low, new_close),
+            synth = forming._replace(
+                high=max(forming.high, new_close),
+                low=min(forming.low, new_close),
                 close=new_close,
                 volume=float(quote.cumulative_volume),
                 extra_fields=self._extra_fields(),

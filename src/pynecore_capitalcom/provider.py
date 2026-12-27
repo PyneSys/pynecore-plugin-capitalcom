@@ -24,14 +24,18 @@ from pynecore.core.broker.models import (
     ExchangeCapabilities,
     Quote,
 )
+from pynecore.core.ohlcv import OHLCVReader
 from pynecore.core.plugin import override
-from pynecore.core.syminfo import SymInfo, SymInfoAnchor, SymInfoInterval, SymInfoSession
+from pynecore.core.syminfo import SymInfo, SymInfoAnchor
+from pynecore.core.week_sessions import DAY_SECONDS, week_to_sessions
 from pynecore.lib.timeframe import in_seconds
 from pynecore.types.ohlcv import OHLCV, AskOHLC
 
 from ._base import _CapitalComBase
 from .exceptions import CapitalComTransportError, HistoricalPricesNotFoundError
+from .grid import DAY_MS, HOUR_MS, SessionGrid, needs_session_grid, utc_naive
 from .helpers import (
+    OPENING_HOURS_DAYS,
     TIMEFRAMES,
     TIMEFRAMES_INV,
     TRADINGVIEW_SESSION_ANCHORS,
@@ -39,6 +43,7 @@ from .helpers import (
     _INSTRUMENT_RULES_TTL_S,
     _parse_opening_hours_segment,
     _regular_week_opening_hours,
+    _seconds_of_day,
     _wire_float,
 )
 from .models import _InstrumentRules
@@ -46,9 +51,33 @@ from .models import _InstrumentRules
 logger = logging.getLogger(__name__)
 
 
+#: The longest a market may be closed for (a holiday beside a weekend). A longer hole at
+#: the start means the venue no longer has the source bars.
+_SOURCE_GAP_MS = 5 * DAY_MS
+
+
 def _utc_now() -> datetime:
     """The current instant; the week whose dates resolve DST in symbol-info conversions."""
     return datetime.now(UTC)
+
+
+def _clock(second: int) -> time:
+    """The time of day ``second`` seconds after midnight."""
+    return time(second // 3600, second % 3600 // 60, second % 60)
+
+
+def _price_bar(price: dict) -> OHLCV:
+    """A row of the ``/prices`` response as a bar with its ask side."""
+    opened, high, low, close = (
+        price[side] for side in ('openPrice', 'highPrice', 'lowPrice', 'closePrice'))
+    moment = datetime.fromisoformat(price['snapshotTimeUTC']).replace(tzinfo=UTC)
+    return OHLCV(
+        timestamp=int(moment.timestamp()) * 1000,
+        open=float(opened['bid']), high=float(high['bid']),
+        low=float(low['bid']), close=float(close['bid']),
+        volume=float(price.get('lastTradedVolume') or 0.0),
+        ask=AskOHLC(float(opened['ask']), float(high['ask']), float(low['ask']), float(close['ask'])),
+    )
 
 
 class _ProviderMixin(_CapitalComBase, ABC):
@@ -143,115 +172,46 @@ class _ProviderMixin(_CapitalComBase, ABC):
                 "(a holiday week); the weekly template uses the regular shape there",
                 instrument['epic'], ', '.join(replaced_days))
 
-        from pynecore.types.weekdays import Weekdays
         tz = opening_hours_data['zone']
-        opening_hours = []
-        session_starts = []
-        session_ends = []
 
         # Anchor a (source_day, source_time) pair on a real date in the
         # source tz so the conversion captures BOTH the time-of-day and
         # the day shift (e.g. Tokyo Mon 09:00 → US/Eastern Sun 19:00).
-        # Returning only ``.time()`` like the previous ``timetz`` helper
-        # silently dropped the day shift and made sessions fire on the
-        # wrong local weekday for any market whose opening hours zone
-        # crosses local midnight against ``self.timezone``.
         # ``datetime.combine`` with ``ZoneInfo`` resolves DST on the
         # target date itself, not on ``now()``.
         now_utc = _utc_now()
 
-        def to_local_dt(_t: time, _tz: str, _day_val: int) -> datetime:
+        def to_local_dt(_t: time, _tz: str, _day_val: int, days: int = 0) -> datetime:
             now_src = now_utc.astimezone(ZoneInfo(_tz))
             target_date = (now_src + timedelta(
-                days=(_day_val - now_src.weekday()) % 7,
+                days=(_day_val - now_src.weekday()) % 7 + days,
             )).date()
             src_dt = datetime.combine(target_date, _t, tzinfo=ZoneInfo(_tz))
             return src_dt.astimezone(ZoneInfo(self.timezone))
 
-        midnight = time(hour=0, minute=0)
-        for day in ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']:
-            ohs = opening_hours_data[day]
-            day_val = Weekdays[day.capitalize()]
-            for oh in ohs:
+        def localize(week_open: int, week_close: int) -> tuple[datetime, datetime]:
+            # Both ends hang on the date of the open: the fetched week starts today,
+            # so the weekday of the close alone may name a date a week off.
+            day, open_second = divmod(week_open, DAY_SECONDS)
+            days, close_second = divmod(week_close - day * DAY_SECONDS, DAY_SECONDS)
+            return (to_local_dt(_clock(open_second), tz, day),
+                    to_local_dt(_clock(close_second), tz, day, days))
+
+        spans: list[tuple[int, int]] = []
+        for day_index, day in enumerate(OPENING_HOURS_DAYS):
+            for oh in opening_hours_data[day]:
                 parsed = _parse_opening_hours_segment(oh)
                 if parsed is None:
                     continue
-                start_raw, end_raw = parsed
-                if start_raw == midnight and end_raw == midnight:
-                    # 24h source-day ("00:00 - 00:00"). PyneCore's
-                    # ``_check_session`` treats ``start == end`` as a zero
-                    # length session and reads the symbol as closed for
-                    # the day, so encode the source day as
-                    # ``00:00 - 23:59:59`` and run it through the same
-                    # TZ-shift + local-midnight split path as a normal
-                    # segment — for crypto/forex the per-source-day
-                    # pieces stitch back into a continuous local week.
-                    start_for_tz = time(0, 0, 0)
-                    end_for_tz = time(23, 59, 59)
-                    emit_start_marker = False
-                    emit_end_marker = False
-                else:
-                    start_for_tz = start_raw
-                    # Midnight in the source zone is the day-boundary
-                    # sentinel: ``"17:00 - 00:00"`` means "open from 17:00
-                    # to end-of-source-day". Treating that 00:00 literally
-                    # would either build a zero-length interval (if the
-                    # sentinel converts to local midnight too) or stretch
-                    # the interval an extra day past the boundary. Encode
-                    # the boundary as ``23:59:59`` of the same source day
-                    # before TZ conversion so the local split at midnight
-                    # behaves identically to a non-sentinel end.
-                    end_for_tz = (time(23, 59, 59) if end_raw == midnight
-                                  else end_raw)
-                    # Markers fire on every real boundary — midnight in
-                    # the source zone is NOT a real boundary (it is a
-                    # day-roll sentinel). A non-midnight source that
-                    # happens to convert to local midnight is still a
-                    # real boundary and emits.
-                    emit_start_marker = start_raw != midnight
-                    emit_end_marker = end_raw != midnight
-
-                start_dt = to_local_dt(start_for_tz, tz, day_val.value)
-                end_dt = to_local_dt(end_for_tz, tz, day_val.value)
-                # Source-side overnight (end <= start in source) — bump
-                # the end into the next source-day before conversion.
-                # Capital.com's per-day openingHours doesn't list this
-                # shape today, but the guard avoids a malformed empty /
-                # negative interval if the encoding ever changes.
-                if end_dt <= start_dt:
-                    end_dt = end_dt + timedelta(days=1)
-
-                if start_dt.date() == end_dt.date():
-                    opening_hours.append(SymInfoInterval(
-                        day=start_dt.weekday(),
-                        start=start_dt.time(),
-                        end=end_dt.time(),
-                    ))
-                else:
-                    # The local interval crosses local midnight — split
-                    # so ``_check_session`` can match candles on both
-                    # local weekdays. Its overnight handling only catches
-                    # post-midnight candles when there is a separate
-                    # ``(next_day, 00:00, …)`` entry to match against.
-                    opening_hours.append(SymInfoInterval(
-                        day=start_dt.weekday(),
-                        start=start_dt.time(),
-                        end=time(23, 59, 59),
-                    ))
-                    opening_hours.append(SymInfoInterval(
-                        day=end_dt.weekday(),
-                        start=time(0, 0, 0),
-                        end=end_dt.time(),
-                    ))
-
-                if emit_start_marker:
-                    session_starts.append(SymInfoSession(
-                        day=start_dt.weekday(), time=start_dt.time(),
-                    ))
-                if emit_end_marker:
-                    session_ends.append(SymInfoSession(
-                        day=end_dt.weekday(), time=end_dt.time(),
-                    ))
+                start_second = _seconds_of_day(parsed[0])
+                # Midnight is the end of the source day here, never its start:
+                # ``"17:00 - 00:00"`` runs to 24:00, ``"00:00 - 00:00"`` all day.
+                end_second = _seconds_of_day(parsed[1], end=True)
+                if end_second <= start_second:
+                    end_second += DAY_SECONDS
+                midnight = day_index * DAY_SECONDS
+                spans.append((midnight + start_second, midnight + end_second))
+        opening_hours, session_starts, session_ends = week_to_sessions(spans, localize)
 
         # Measured TradingView session opens, converted like the opening hours: the
         # DST of each real date in this week, the weekday shift included.
@@ -355,11 +315,16 @@ class _ProviderMixin(_CapitalComBase, ABC):
         The response carries bid and ask OHLC together, so every bar is
         stored with its ask side and ``with_extra`` has nothing to gate.
         """
+        assert self.timeframe is not None
+        grid = self.session_grid()
+        if grid is not None:
+            self._download_session_bars(grid, time_from, time_to, on_progress, limit or 1000)
+            return
+
         tf = time_from.replace(tzinfo=None)
         tt = (time_to if time_to is not None else datetime.now(UTC)).replace(tzinfo=None)
 
         # Bars that close *after* this cutoff are still forming — drop them.
-        assert self.timeframe is not None
         interval = timedelta(seconds=in_seconds(self.timeframe))
         now_naive = datetime.now(UTC).replace(tzinfo=None)
 
@@ -378,25 +343,11 @@ class _ProviderMixin(_CapitalComBase, ABC):
                     break
                 previous_tf = tf
 
-                try:
-                    res: dict = self.get_historical_prices(time_from=tf, limit=limit or 1000)
-                except HistoricalPricesNotFoundError:
+                ps = self._price_page(tf, limit or 1000)
+                if not ps:
                     # A confirmed empty venue range ends this download while
                     # preserving every bar already written.
                     break
-                except httpx.TransportError as e:
-                    # The request never reached the venue (no DNS yet after a
-                    # host reboot, a refused or dropped connection, a
-                    # timeout). Surfaced as the retryable provider error, so
-                    # ``pyne run`` waits and downloads again instead of
-                    # aborting the start with a traceback.
-                    raise CapitalComTransportError(
-                        f"Capital.com HTTP transport error on prices/{self.symbol}: "
-                        f"{str(e) or type(e).__name__}"
-                    ) from e
-                if not res or not res['prices']:
-                    break
-                ps = res['prices']
 
                 for p in ps:
                     t = datetime.fromisoformat(p['snapshotTimeUTC'])
@@ -414,23 +365,7 @@ class _ProviderMixin(_CapitalComBase, ABC):
                         # infinite loop if ``tf`` failed to advance past
                         # the partial bar on a re-request.
                         raise StopIteration
-                    bid_o = float(p['openPrice']['bid'])
-                    bid_h = float(p['highPrice']['bid'])
-                    bid_l = float(p['lowPrice']['bid'])
-                    bid_c = float(p['closePrice']['bid'])
-                    ask_o = float(p['openPrice']['ask'])
-                    ask_h = float(p['highPrice']['ask'])
-                    ask_l = float(p['lowPrice']['ask'])
-                    ask_c = float(p['closePrice']['ask'])
-
-                    bar_open_s = int(t.replace(tzinfo=UTC).timestamp())
-                    ohlcv = OHLCV(
-                        timestamp=bar_open_s * 1000,
-                        open=bid_o, high=bid_h, low=bid_l, close=bid_c,
-                        volume=float(p['lastTradedVolume']),
-                        ask=AskOHLC(ask_o, ask_h, ask_l, ask_c),
-                    )
-
+                    ohlcv = _price_bar(p)
                     self.save_ohlcv_data(ohlcv)
                     # Seed the live synth pipeline so the very first WS
                     # quote can produce an intra-bar update — without this
@@ -441,7 +376,7 @@ class _ProviderMixin(_CapitalComBase, ABC):
                     # intra-bar update (``is_new_bar=False``) and does
                     # not advance ``bar_index``.
                     self._last_bar_ohlcv = ohlcv
-                    self._last_bar_timestamp = bar_open_s
+                    self._last_bar_timestamp = ohlcv.timestamp // 1000
                     # Advance the pagination cursor one full timeframe past
                     # the last stored bar. ``/prices`` treats ``from`` as
                     # inclusive, so ``t + interval`` starts the next page at
@@ -455,6 +390,151 @@ class _ProviderMixin(_CapitalComBase, ABC):
 
         if on_progress:
             on_progress(tt)
+
+    def _price_page(self, time_from: datetime, limit: int, resolution: str | None = None) -> list[dict]:
+        """One page of ``/prices``, empty when the venue has no bar in its range.
+
+        :param time_from: The start, naive UTC, inclusive.
+        :param limit: The most bars to return.
+        :param resolution: Capital.com resolution; defaults to the plugin's own.
+        :raises CapitalComTransportError: When the request did not reach the venue (no DNS
+            yet after a host reboot, a refused or dropped connection, a timeout). ``pyne run``
+            retries that error instead of aborting the start.
+        """
+        try:
+            if resolution is None:
+                res = self.get_historical_prices(time_from=time_from, limit=limit)
+            else:
+                res = self.get_historical_prices(
+                    time_from=time_from, limit=limit, resolution=resolution)
+        except HistoricalPricesNotFoundError:
+            return []
+        except httpx.TransportError as e:
+            raise CapitalComTransportError(
+                f"Capital.com HTTP transport error on prices/{self.symbol}: "
+                f"{str(e) or type(e).__name__}"
+            ) from e
+        return res.get('prices') or []
+
+    # --- bars cut by the trading day ---------------------------------------
+
+    def session_grid(self) -> SessionGrid | None:
+        """The grid of the plugin's bars; ``None`` when the venue's own bars are used."""
+        assert self.symbol is not None and self.timeframe is not None
+        if not needs_session_grid(self.symbol, self.timeframe):
+            return None
+        sym_info = self._sym_info
+        if sym_info is None:
+            sym_info = self.update_symbol_info() if self.ohlcv_path is None else self.get_symbol_info()
+        cached = self._session_grid
+        if cached is None or cached[0] is not sym_info:
+            cached = self._session_grid = (sym_info, SessionGrid(sym_info, self.timeframe))
+        return cached[1]
+
+    def _walk_prices(self, timeframe: str, start_ms: int, end_ms: int, limit: int = 1000,
+                     on_progress: Callable[[datetime], None] | None = None) -> list[OHLCV]:
+        """The venue's bars of a timeframe that open in ``[start_ms, end_ms)``.
+
+        Pages without a bar before the first one are stepped over: the venue keeps its
+        shorter timeframes for a shorter time.
+
+        :param timeframe: The timeframe in TradingView format.
+        :param start_ms: The first opening wanted.
+        :param end_ms: Where to stop.
+        :param limit: Bars per request.
+        :param on_progress: Receives the time reached.
+        """
+        resolution = self.to_exchange_timeframe(timeframe)
+        step_ms = int(in_seconds(timeframe)) * 1000
+        bars: list[OHLCV] = []
+        cursor = start_ms
+        while cursor < end_ms:
+            if on_progress:
+                on_progress(utc_naive(cursor))
+            page = [bar for bar in map(_price_bar, self._price_page(utc_naive(cursor), limit, resolution))
+                    if bar.timestamp >= cursor]
+            if page:
+                bars.extend(bar for bar in page if bar.timestamp < end_ms)
+                cursor = page[-1].timestamp + step_ms
+            elif bars:
+                break
+            else:
+                cursor += limit * step_ms
+        return bars
+
+    def closed_session_bars(self, grid: SessionGrid, since_ms: int, now_ms: float) -> list[OHLCV]:
+        """The closed bars of a grid that open after ``since_ms``, from the venue's history.
+
+        :param grid: The bars to build.
+        :param since_ms: The opening of the last bar the caller has.
+        :param now_ms: The current time, Unix milliseconds.
+        """
+        source = self._walk_prices(grid.source, since_ms, int(now_ms))
+        return [bar for bar in grid.closed(grid.build(source), source, now_ms)
+                if bar.timestamp > since_ms]
+
+    def forming_session_bar(self, grid: SessionGrid, now_ms: float) -> OHLCV | None:
+        """What the venue's history has of the bar forming now."""
+        opened = grid.open_of(int(now_ms))
+        if opened is None or opened > now_ms or grid.end_of(opened) <= now_ms:
+            return None
+        built = grid.build(self._walk_prices(grid.source, opened, int(now_ms)))
+        return built[-1] if built and built[-1].timestamp == opened else None
+
+    def _download_session_bars(self, grid: SessionGrid, time_from: datetime, time_to: datetime,
+                               on_progress: Callable[[datetime], None] | None, limit: int) -> None:
+        """The download of a timeframe whose bars are cut by the trading day.
+
+        Where the venue has no source bars any more, its own bars of the timeframe stand
+        in, stamped with the trading day they cover most of. A file that still holds bars
+        cut by the UTC day is rebuilt from its start instead of continued: the two kinds
+        do not fit one series. Its own bars then fill in where the source does not reach.
+        """
+        now_ms = epoch_time() * 1000
+        from_ms = int(time_from.replace(tzinfo=time_from.tzinfo or UTC).timestamp() * 1000)
+        to_ms = min(int(time_to.replace(tzinfo=time_to.tzinfo or UTC).timestamp() * 1000), int(now_ms))
+
+        venue: list[OHLCV] = []
+        rebuild = self.resume_timestamp is not None and grid.is_venue_cut(self.resume_timestamp)
+        if rebuild:
+            assert self.ohlcv_path is not None
+            with OHLCVReader(self.ohlcv_path) as reader:
+                assert reader.start_timestamp is not None
+                venue = list(reader.read_from(reader.start_timestamp))
+            from_ms = min(from_ms, venue[0].timestamp)
+            logger.warning(
+                "The %s bars of %s in %s are cut by the UTC day; they are rebuilt by the "
+                "trading day", self.timeframe, self.symbol, self.ohlcv_path.name)
+
+        first = grid.open_of_venue_bar(from_ms) if rebuild else grid.open_of(from_ms)
+        first = from_ms if first is None else min(first, from_ms)
+        # The last bar opens by ``to_ms`` and is built whole
+        last = grid.open_of(to_ms)
+        until = to_ms + 1 if last is None or last > to_ms else max(to_ms + 1, grid.end_of(last))
+        # An hour the market opens early at (see SessionGrid) lies before the open
+        source = self._walk_prices(
+            grid.source, first - 2 * HOUR_MS, min(until, int(now_ms)), limit, on_progress)
+        built = grid.build(source)
+        reached = source[0].timestamp if source else to_ms
+        if not rebuild and reached > first + _SOURCE_GAP_MS:
+            assert self.timeframe is not None
+            venue = self._walk_prices(self.timeframe, first, reached, limit)
+        bars = [bar for bar in grid.join(built, source, venue) if first <= bar.timestamp <= to_ms]
+        if bars and built and bars[-1].timestamp == built[-1].timestamp:
+            bars = grid.closed(bars, source, now_ms)
+        elif bars and grid.end_of(bars[-1].timestamp) > now_ms:
+            bars = bars[:-1]
+
+        if bars:
+            if rebuild:
+                assert self.ohlcv_file is not None
+                self.ohlcv_file.truncate()
+                self.resume_timestamp = None
+            self.save_ohlcv_data(bars)
+            self._last_bar_ohlcv = bars[-1]
+            self._last_bar_timestamp = bars[-1].timestamp // 1000
+        if on_progress:
+            on_progress(utc_naive(to_ms))
 
     # --- BrokerPlugin: capabilities + read-only state ----------------------
 

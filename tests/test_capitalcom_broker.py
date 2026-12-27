@@ -10787,10 +10787,9 @@ def __test_update_symbol_info_marker_uses_source_midnight__(monkeypatch):
     assert info.session_ends[0].time == _time(8, 0)
 
 
-def __test_update_symbol_info_24h_emits_no_session_markers__(monkeypatch):
-    """A 24h instrument (``00:00 - 00:00`` every day) emits the daily interval
-    but no session_start / session_end markers — midnight is the day boundary,
-    not a real transition.
+def __test_update_symbol_info_open_week_is_cut_into_trading_days__(monkeypatch):
+    """A week without a pause (Sunday 17:00 to Friday midnight) is cut into trading
+    days at the time of day it opens at, each with its own open and close.
     """
     broker = _FakeBroker(
         symbol="EURUSD",
@@ -10832,34 +10831,18 @@ def __test_update_symbol_info_24h_emits_no_session_markers__(monkeypatch):
 
     info = broker.update_symbol_info()
 
-    # Only the Sunday 17:00 entry is a real session start; weekday 24h sessions
-    # are continuous, no markers emitted.
-    assert len(info.session_starts) == 1
-    assert info.session_starts[0].time == _time(17, 0)
-    assert info.session_ends == []
-    # Six intervals total: five weekday 24h + one Sunday 17:00→midnight.
-    assert len(info.opening_hours) == 6
-    # 24h sessions must be represented as full-day intervals (start 00:00,
-    # end 23:59:59) — NOT zero-length ``start == end == midnight``, which
-    # ``pynecore.lib.session._check_session`` would treat as closed all day.
-    weekday_intervals = [iv for iv in info.opening_hours
-                         if iv.start == _time(0, 0) and iv.end == _time(23, 59, 59)]
-    assert len(weekday_intervals) == 5, (
-        "24h sessions must use full-day shape, not start==end==midnight"
-    )
+    evening, day_end = _time(17, 0), _time(23, 59, 59)
+    assert info.opening_hours == [
+        (6, evening, evening), (0, evening, evening), (1, evening, evening),
+        (2, evening, evening), (3, evening, evening), (4, evening, day_end)]
+    assert info.session_starts == [(day, evening) for day in (6, 0, 1, 2, 3, 4)]
+    assert info.session_ends == [*((day, evening) for day in range(5)), (4, day_end)]
 
 
-def __test_update_symbol_info_tz_shift_splits_local_midnight__(monkeypatch):
-    """A source session whose local-tz conversion crosses local midnight
-    must be split into two daily intervals — one ending at 23:59:59 of
-    the start local-day, one starting at 00:00 of the end local-day —
-    and the day field must use the LOCAL weekday, not the source one.
-
-    ``pynecore.lib.session._check_session`` matches candles by exact
-    weekday, then extends overnight. Recording the source weekday with a
-    converted local time would fire the session on the wrong local day
-    entirely; not splitting would silently miss every post-midnight
-    candle on the next local day.
+def __test_update_symbol_info_tz_shift_keeps_the_session_whole__(monkeypatch):
+    """A source session whose local-tz conversion crosses local midnight stays one
+    row under the LOCAL weekday it opens on: the runtime tells from it that the
+    evening belongs to the next trading day.
     """
     from pynecore.types.weekdays import Weekdays
 
@@ -10907,17 +10890,7 @@ def __test_update_symbol_info_tz_shift_splits_local_midnight__(monkeypatch):
     sun = Weekdays.Sun.value
     mon = Weekdays.Mon.value
 
-    intervals_by_day: dict[int, list] = {}
-    for iv in info.opening_hours:
-        intervals_by_day.setdefault(iv.day, []).append(iv)
-    assert set(intervals_by_day.keys()) == {sun, mon}, (
-        f"local interval must cover Sun + Mon after TZ split, got "
-        f"{sorted(intervals_by_day.keys())}"
-    )
-    sun_iv = intervals_by_day[sun][0]
-    mon_iv = intervals_by_day[mon][0]
-    assert sun_iv.start == _time(19, 0) and sun_iv.end == _time(23, 59, 59)
-    assert mon_iv.start == _time(0, 0) and mon_iv.end == _time(3, 0)
+    assert info.opening_hours == [(sun, _time(19, 0), _time(3, 0))]
 
     # Markers track the local-tz boundary, not the source weekday.
     assert len(info.session_starts) == 1

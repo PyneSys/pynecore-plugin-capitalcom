@@ -50,6 +50,7 @@ from pynecore.core.syminfo import SymInfo
 from pynecore.types.ohlcv import OHLCV
 
 from .config import CapitalComConfig
+from .grid import SessionGrid
 from .helpers import _size_from_units
 from .models import (
     _ActivityCursor,
@@ -341,6 +342,7 @@ class _CapitalComBase(BrokerPlugin[CapitalComConfig], ABC):
                 time_from: datetime | None = None,
                 time_to: datetime | None = None,
                 limit: int = 1000,
+                resolution: str | None = None,
         ) -> dict: ...
 
     # --- REST/auth state ---
@@ -572,6 +574,8 @@ class _CapitalComBase(BrokerPlugin[CapitalComConfig], ABC):
     # watchdog treats that as 24/7 fallback during early init or for
     # plugins that never call it.
     _sym_info: SymInfo | None
+    #: The grid of the plugin's bars and the symbol info it was made from
+    _session_grid: tuple[SymInfo, SessionGrid] | None
 
     # ------------------------------------------------------------------
     # Capital.com–private cross-mix-in method surface.
@@ -1015,6 +1019,13 @@ class _CapitalComBase(BrokerPlugin[CapitalComConfig], ABC):
     def _disappearance_tracker(self) -> 'DisappearanceTracker': ...
 
     _connection_generation: int
+
+    # --- Bars cut by the trading day (provider.py) ---
+    def session_grid(self) -> SessionGrid | None: ...
+
+    def closed_session_bars(self, grid: SessionGrid, since_ms: int, now_ms: float) -> list[OHLCV]: ...
+
+    def forming_session_bar(self, grid: SessionGrid, now_ms: float) -> OHLCV | None: ...
 
     # --- Recovery (recovery.py) ---
     async def _load_activity_cursor_from_events(self) -> None: ...

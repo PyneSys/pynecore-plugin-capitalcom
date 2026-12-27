@@ -240,6 +240,7 @@ class CapitalCom(
         # ``None`` as 24/7 fallback so legacy behaviour is preserved
         # during early init.
         self._sym_info = None
+        self._session_grid = None
 
         # Broker state
         self._account_preferences: dict | None = None

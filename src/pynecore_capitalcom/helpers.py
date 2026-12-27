@@ -117,6 +117,13 @@ TRADINGVIEW_SESSION_ANCHORS: dict[str, tuple[str, tuple[tuple[int, time], ...]]]
     'BTCUSD': ('America/New_York', tuple((d, time(17, 0)) for d in range(7))),
 }
 
+# The hours TradingView's daily and weekly bars are made of, for the measured epics whose
+# session is shorter than Capital.com's trading day: epic -> (timezone, open, close).
+TRADINGVIEW_DAY_HOURS: dict[str, tuple[str, time, time]] = {
+    'AAPL': ('America/New_York', time(9, 30), time(16, 0)),
+    'TSLA': ('America/New_York', time(9, 30), time(16, 0)),
+}
+
 
 def _is_session_error(code: str) -> bool:
     """Return True when ``code`` says the venue session behind our tokens is gone.

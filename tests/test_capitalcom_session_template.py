@@ -2,15 +2,19 @@
 @pyne
 """
 import json
-from datetime import UTC, datetime, time
+from collections import Counter
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
 import pynecore_capitalcom.provider as provider_module
-from pynecore.core.syminfo import SymInfoAnchor
+from pynecore.core.resampler import overnight_opens, trading_day
+from pynecore.core.session import is_point_in_session
+from pynecore.core.syminfo import SymInfoAnchor, SymInfoInterval
 from pynecore_capitalcom import CapitalCom, CapitalComConfig
-from pynecore_capitalcom.helpers import _regular_week_opening_hours
+from pynecore_capitalcom.helpers import OPENING_HOURS_DAYS, _regular_week_opening_hours
 
 #: Capital.com ``openingHours`` of 18 epics, fetched on 2026-11-27 (Thanksgiving week).
 __test_helper_HOLIDAY_WEEK = json.loads(
@@ -148,9 +152,65 @@ def __test_holiday_template_reaches_the_symbol_info__(monkeypatch):
     info = __test_helper_symbol_info(
         monkeypatch, 'US30', __test_helper_HOLIDAY_WEEK['US30'], __test_helper_NOV_WEEK)
 
-    def local_day(day):
-        return sorted((iv.start, iv.end) for iv in info.opening_hours if iv.day == day)
-
-    assert local_day(3) == local_day(2)
-    assert local_day(4) == [(time(0, 0), time(17, 0))]
+    assert info.opening_hours == [
+        *(SymInfoInterval(day, time(17, 5), time(17, 0)) for day in range(4)),
+        SymInfoInterval(6, time(18, 0), time(17, 0))]
     assert max(e for e in info.session_ends if e.day == 4).time == time(17, 0)
+
+
+def __test_helper_trading_days(info, first, days):
+    """The trading day of every traded minute, as ``{date: minutes}``."""
+    tz = ZoneInfo(info.timezone)
+    overnight = overnight_opens(info.opening_hours, info.session_starts)
+    minutes = Counter()
+    for minute in range(days * 1440):
+        instant = first + timedelta(minutes=minute)
+        if is_point_in_session(info.opening_hours, instant.astimezone(tz)):
+            minutes[trading_day(instant.timestamp(), tz, overnight)] += 1
+    return minutes
+
+
+@pytest.mark.parametrize('epic, minutes', [
+    ('EURUSD', [1440, *[1435] * 4]),  # Sunday opens at 17:00, the other evenings at 17:05
+    ('US30', [1380, *[1435] * 4]),
+    ('GOLD', [1379] * 5),
+])
+def __test_a_five_day_market_has_five_trading_days__(monkeypatch, epic, minutes):
+    """The evening before counts to the day it leads into, Sunday's to Monday, and no
+    minute of the venue's own hours is lost or added."""
+    info = __test_helper_symbol_info(
+        monkeypatch, epic, __test_helper_HOLIDAY_WEEK[epic], __test_helper_NOV_WEEK)
+    days = __test_helper_trading_days(info, datetime(2026, 12, 6, 5, tzinfo=UTC), 7)
+    assert days == dict(zip((date(2026, 12, d) for d in range(7, 12)), minutes))
+
+
+def __test_btcusd_trades_every_trading_day__(monkeypatch):
+    info = __test_helper_symbol_info(
+        monkeypatch, 'BTCUSD', __test_helper_HOLIDAY_WEEK['BTCUSD'], __test_helper_NOV_WEEK)
+    days = __test_helper_trading_days(info, datetime(2026, 12, 6, 22, tzinfo=UTC), 7)
+    assert days == {date(2026, 12, d): 1315 if d == 12 else 1435 for d in range(7, 14)}
+
+
+def __test_a_session_longer_than_a_day_stays_open__(monkeypatch):
+    """In the week the clocks change, a session can last over 24 hours on the wall
+    clock; its last hour must not turn the row into an hour's session."""
+    info = __test_helper_symbol_info(
+        monkeypatch, 'BTCUSD', __test_helper_HOLIDAY_WEEK['BTCUSD'],
+        datetime(2026, 3, 6, 12, 0, tzinfo=UTC))
+    assert SymInfoInterval(5, time(17, 5), time(17, 5)) in info.opening_hours
+    assert SymInfoInterval(6, time(17, 5), time(18, 0)) in info.opening_hours
+
+
+def __test_share_cfd_week_is_cut_at_its_open__(monkeypatch):
+    """AAPL trades from Sunday 20:00 New York without a pause; the venue's own cuts
+    (midnight UTC, 01:15) are no session boundaries."""
+    info = __test_helper_symbol_info(
+        monkeypatch, 'AAPL', __test_helper_HOLIDAY_WEEK['AAPL'], __test_helper_NOV_WEEK)
+    assert info.session_starts == [(day, time(20, 0)) for day in (6, 0, 1, 2, 3)]
+
+
+def __test_a_market_that_never_closes_trades_by_the_calendar_day__(monkeypatch):
+    hours = {'zone': "UTC", **{day: ["00:00 - 00:00"] for day in OPENING_HOURS_DAYS}}
+    info = __test_helper_symbol_info(monkeypatch, 'X', hours, __test_helper_NOV_WEEK)
+    assert info.opening_hours == [(day, time(0, 0), time(23, 59, 59)) for day in range(7)]
+    assert info.session_starts == [(day, time(0, 0)) for day in range(7)]
