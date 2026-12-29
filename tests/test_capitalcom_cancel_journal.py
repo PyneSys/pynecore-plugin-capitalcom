@@ -33,7 +33,11 @@ import pytest
 
 from pynecore.core.broker.exceptions import OrderDispositionUnknownError
 from pynecore.core.broker.idempotency import KIND_CANCEL as COID_KIND_CANCEL
-from pynecore.core.broker.models import CancelIntent, DispatchEnvelope
+from pynecore.core.broker.models import (
+    CancelDispositionOutcome,
+    CancelIntent,
+    DispatchEnvelope,
+)
 from pynecore.core.broker.run_identity import RunIdentity
 from pynecore.core.broker.storage import BrokerStore
 from pynecore.core.broker.store_helpers import KIND_CANCEL
@@ -378,4 +382,74 @@ def __test_cancel_sweep_whose_booking_failed_lands_once_on_the_engine_retry__(
     live = {row.client_order_id for row in ctx.iter_live_orders()}
     assert 'coid-target' not in live and cmd_coid not in live
     assert [kind for kind, _ in _events_for(ctx, 'coid-target')].count('cancelled') == 1
+    store.close()
+
+
+def __test_cancel_retried_in_an_outage_ends_once_its_position_is_gone__(tmp_path):
+    """A bracket cancel whose answer was lost twice ends when the position is gone."""
+    broker, store, ctx = _make_broker(tmp_path, responses={
+        ('error', 'positions/deal-P', 'put'): httpx.TimeoutException('PUT timeout'),
+        ('positions', 'get'): {'positions': []},
+        ('workingorders', 'get'): {'workingOrders': []},
+        ('history/activity', 'get'): {'activities': []},
+    })
+    env = _seed_sweep_target(ctx, 'leg')
+    cmd_coid = env.client_order_id(COID_KIND_CANCEL)
+    for _ in range(2):
+        with pytest.raises(OrderDispositionUnknownError):
+            asyncio.run(broker.execute_cancel(env))
+        cmd_row = ctx.get_order(cmd_coid)
+        assert cmd_row is not None
+        assert 'coid-target' in cmd_row.extras['target_coids']
+        assert cmd_coid not in cmd_row.extras['target_coids']
+
+    asyncio.run(broker._recover_in_flight_submissions())
+
+    cmd_row = ctx.get_order(cmd_coid)
+    assert cmd_row is not None
+    assert cmd_row.state == 'confirmed' and cmd_row.closed_ts_ms is not None
+    store.close()
+
+
+@pytest.mark.parametrize('position_open', [False, True])
+def __test_cancel_that_lists_itself_is_ended_by_recovery__(tmp_path, position_open):
+    """Recovery ends a stored cancel that lists itself and an already closed leg."""
+    broker, store, ctx = _make_broker(tmp_path, responses={
+        ('positions', 'get'): {'positions': [
+            {'position': {'dealId': 'deal-P', 'direction': 'BUY', 'size': 1.0, 'level': 1.2},
+             'market': {'epic': 'EURUSD'}},
+        ] if position_open else []},
+        ('workingorders', 'get'): {'workingOrders': []},
+        ('history/activity', 'get'): {'activities': []},
+    })
+    _seed_sweep_target(ctx, 'leg')
+    ctx.close_order('coid-target')
+    ctx.upsert_order(
+        'cancel-cmd', symbol='EURUSD', side='sell', qty=2.0,
+        state='disposition_unknown', pine_entry_id='Exit', from_entry='Long',
+        extras={'kind': KIND_CANCEL, 'target_coids': ['coid-target', 'cancel-cmd']},
+    )
+
+    asyncio.run(broker._recover_in_flight_submissions())
+
+    cmd_row = ctx.get_order('cancel-cmd')
+    assert cmd_row is not None
+    assert cmd_row.state == 'confirmed' and cmd_row.closed_ts_ms is not None
+    store.close()
+
+
+def __test_cancel_outcome_ignores_the_parked_cancel_of_the_same_entry__(tmp_path):
+    """An unanswered cancel left live does not hide that its entry already ended."""
+    broker, store, ctx = _make_broker(tmp_path)
+    env = _seed_sweep_target(ctx, 'working')
+    ctx.close_order('coid-target')
+    assert (asyncio.run(broker.execute_cancel_with_outcome(env))
+            is CancelDispositionOutcome.CANCEL_CONFIRMED)
+    ctx.upsert_order(
+        'cancel-cmd', symbol='EURUSD', side='buy', qty=1.0,
+        state='disposition_unknown', pine_entry_id='Long',
+        extras={'kind': KIND_CANCEL, 'target_coids': ['coid-target']},
+    )
+    assert (asyncio.run(broker.execute_cancel_with_outcome(env))
+            is CancelDispositionOutcome.CANCEL_CONFIRMED)
     store.close()

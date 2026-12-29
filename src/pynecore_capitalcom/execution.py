@@ -50,6 +50,7 @@ from pynecore.core.broker.journal import DispatchJournal
 from pynecore.core.broker.one_way_emulator import close_leg_row_client_order_id
 from pynecore.core.broker.store_helpers import (
     CLOSE_LEG_STATE_PENDING,
+    COMMAND_KINDS,
     ENTRY_KIND_POSITION,
     ENTRY_KIND_WORKING,
     EXTRAS_KEY_CLOSE_LEG_ID,
@@ -3192,7 +3193,8 @@ class _ExecutionMixin(_CapitalComBase, ABC):
             if not matches_pine:
                 continue
             extras = row.extras or {}
-            if extras.get('leg_kind') in ('tp', 'sl'):
+            if (extras.get('leg_kind') in ('tp', 'sl')
+                    or extras.get('kind') in COMMAND_KINDS):
                 continue
             if extras.get('promoted_from_working_order_id') is not None:
                 promoted.append(row)

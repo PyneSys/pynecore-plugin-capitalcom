@@ -72,6 +72,7 @@ from pynecore.core.broker.journal import (
 )
 from pynecore.core.broker.parked_dispatch import ParkedOutcome, ParkedVerdict
 from pynecore.core.broker.store_helpers import (
+    COMMAND_KINDS,
     ENTRY_KIND_POSITION,
     ENTRY_KIND_WORKING,
     KIND_CANCEL,
@@ -3133,6 +3134,8 @@ class _CapitalComResumeHooks:
 
         * Target row gone (closed by the hook before crash, or removed
           from the store) → target is considered swept.
+        * Target row that is a command itself (this cancel included) →
+          no order at the venue, nothing to wait for; counted as swept.
         * Target row alive with an ``exchange_order_id`` absent from
           both the working-orders and positions snapshots → broker side
           confirms it vanished; counted as swept.
@@ -3169,13 +3172,15 @@ class _CapitalComResumeHooks:
         swept_targets: list[str] = []
         for target_coid in target_coids:
             target_row = self.plugin.store_ctx.get_order(str(target_coid))
-            if target_row is None or target_row.state in (
-                    'closed', 'cancelled', 'rejected', 'filled',
-            ):
+            if (target_row is None or target_row.closed_ts_ms is not None
+                    or target_row.state in ('closed', 'cancelled', 'rejected', 'filled')):
                 swept_targets.append(str(target_coid))
                 continue
 
             target_extras = target_row.extras or {}
+            if target_extras.get('kind') in COMMAND_KINDS:
+                swept_targets.append(str(target_coid))
+                continue
             leg_kind = target_extras.get('leg_kind')
 
             if leg_kind in ('tp', 'sl'):
