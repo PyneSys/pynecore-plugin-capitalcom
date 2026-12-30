@@ -88,15 +88,20 @@ _SESSION_REFRESH_SAFETY_S = 5 * 60
 # the wait and letting the engine park-and-retry is always safe. Must
 # stay well below the engine's 30s execute timeout.
 _READ_DEADLINE_S = 20.0
-# Capital.com permits one ``POST /session`` per second per API key. Broker and
-# provider instances start concurrently in one process, and separate processes
-# log in with the same key back to back (a bot restart, a history download, a
-# reconcile check), so every ``POST /session`` of every process on the host
-# takes a start slot from one slot file per key, spaced by the venue's
-# interval. The transport still gets one bounded retry because a login from
-# another host may have consumed the venue slot.
-_SESSION_CREATE_MIN_INTERVAL_S = 1.0
-_SESSION_CREATE_RETRY_COUNT = 1
+# Capital.com permits one ``GET /session/encryptionKey`` and one
+# ``POST /session`` per second per API key, counted apart (measured on the demo
+# host 2026-12-30: a second key request 0.81 s after the first is refused with
+# ``error.too-many.requests``, 1.06 s after it is served; the POST that follows
+# its key request at once is served). Broker and provider instances start
+# concurrently in one process, and separate processes log in with the same key
+# back to back (a bot restart, a history download, a reconcile check), so both
+# requests of every process on the host take a start slot from a slot file of
+# their own per key. The interval is a little above the venue's second, because
+# the slots space the sends and the venue counts the arrivals. A refused login
+# is still repeated a bounded number of times: one from another host may have
+# consumed the venue slot.
+_SESSION_CREATE_MIN_INTERVAL_S = 1.1
+_SESSION_CREATE_RETRY_COUNT = 2
 _SESSION_CREATE_GUARD = threading.Lock()
 _SESSION_CREATE_LOCKS: dict[bytes, threading.Lock] = {}
 _ACCOUNT_WRITE_GUARD = threading.Lock()
@@ -187,6 +192,13 @@ def _take_slot(name: str, spacing: float) -> None:
 def _pace_request(pace_key: bytes) -> None:
     """Wait for this user's next request slot across all processes on the host."""
     _take_slot(f"capitalcom-requests-{pace_key.hex()}", _REQUEST_MIN_SPACING_S)
+
+
+def _pace_encryption_key(key_fingerprint: bytes) -> None:
+    """Wait for this API key's next ``GET /session/encryptionKey`` slot across all processes."""
+    _take_slot(
+        f"capitalcom-encryption-keys-{key_fingerprint.hex()}", _SESSION_CREATE_MIN_INTERVAL_S,
+    )
 
 
 def _pace_session_create(key_fingerprint: bytes) -> None:
@@ -517,14 +529,15 @@ class _RestSessionMixin(_CapitalComBase, ABC):
 
         with bootstrap_lock:
             for attempt in range(_SESSION_CREATE_RETRY_COUNT + 1):
-                res: dict = self('session/encryptionKey', method='get')
-                encryption_key = res['encryptionKey']
-                timestamp = res['timeStamp']
-                password = encrypt_password(
-                    self._capital_config.api_password, encryption_key, timestamp,
-                )
-                _pace_session_create(key_fingerprint)
+                _pace_encryption_key(key_fingerprint)
                 try:
+                    res: dict = self('session/encryptionKey', method='get')
+                    encryption_key = res['encryptionKey']
+                    timestamp = res['timeStamp']
+                    password = encrypt_password(
+                        self._capital_config.api_password, encryption_key, timestamp,
+                    )
+                    _pace_session_create(key_fingerprint)
                     session_data = self('session', data=dict(
                         encryptedPassword=True,
                         identifier=self._capital_config.user_email,

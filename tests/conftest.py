@@ -17,6 +17,7 @@ def _unpaced_requests(monkeypatch):
     directory; ``test_capitalcom_request_pacing.py`` covers it on its own.
     """
     monkeypatch.setattr(rest, '_pace_request', lambda _pace_key: None)
+    monkeypatch.setattr(rest, '_pace_encryption_key', lambda _key_fingerprint: None)
     monkeypatch.setattr(rest, '_pace_session_create', lambda _key_fingerprint: None)
 
 

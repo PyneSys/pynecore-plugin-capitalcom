@@ -16,6 +16,7 @@ from pynecore_capitalcom import CapitalCom, CapitalComConfig, rest
 from pynecore_capitalcom.exceptions import CapitalComError
 
 _REAL_PACE_REQUEST = rest._pace_request
+_REAL_PACE_ENCRYPTION_KEY = rest._pace_encryption_key
 _REAL_PACE_SESSION_CREATE = rest._pace_session_create
 
 
@@ -24,6 +25,7 @@ def paced_clock(monkeypatch, tmp_path):
     """A frozen monotonic clock, recorded waits and a private slot directory."""
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setattr(rest, '_pace_request', _REAL_PACE_REQUEST)
+    monkeypatch.setattr(rest, '_pace_encryption_key', _REAL_PACE_ENCRYPTION_KEY)
     monkeypatch.setattr(rest, '_pace_session_create', _REAL_PACE_SESSION_CREATE)
     clock = {'now': 1000.0, 'waits': []}
     waits_lock = threading.Lock()
@@ -131,46 +133,80 @@ def __test_every_rest_call_is_paced_before_the_send__(monkeypatch):
 _API_KEY = b'\x01' * 32
 
 
-def __test_logins_of_separate_processes_are_a_venue_interval_apart__(paced_clock):
-    """A second process's ``POST /session`` waits out the first one's second."""
-    rest._pace_session_create(_API_KEY)
+@pytest.mark.parametrize('pace', [_REAL_PACE_ENCRYPTION_KEY, _REAL_PACE_SESSION_CREATE])
+def __test_logins_of_separate_processes_are_a_venue_interval_apart__(paced_clock, pace):
+    """Both login requests of a second process wait out the first one's second."""
+    pace(_API_KEY)
     _forget_slots()
-    rest._pace_session_create(_API_KEY)
+    pace(_API_KEY)
     assert paced_clock['waits'] == [pytest.approx(rest._SESSION_CREATE_MIN_INTERVAL_S)]
+    assert rest._SESSION_CREATE_MIN_INTERVAL_S > 1.0
 
 
 def __test_login_slots_do_not_take_request_slots__(paced_clock):
+    rest._pace_encryption_key(_API_KEY)
     rest._pace_session_create(_API_KEY)
     rest._pace_request(_KEY)
     assert paced_clock['waits'] == []
 
 
-def __test_login_posts_the_session_only_after_its_slot__(monkeypatch):
-    """Each attempt, the 429 retry included, takes a slot before its ``POST``."""
+_THROTTLED = CapitalComError("API error occured: error.too-many.requests")
+_REFUSED = CapitalComError("API error occured: error.invalid.details")
+_KEY_ANSWER = {'encryptionKey': 'key', 'timeStamp': 1}
+_SESSION_ANSWER = {'currentAccountId': '9374'}
+_KEY_STEP = ['key slot', 'get session/encryptionKey']
+_LOGIN_STEP = ['session slot', 'post session']
+
+
+@pytest.fixture
+def login(monkeypatch):
+    """Run one login against scripted answers; returns the broker and what it did."""
     monkeypatch.setattr(rest, 'encrypt_password', lambda *_args: 'encrypted')
     events: list[str] = []
-    monkeypatch.setattr(rest, '_pace_session_create', lambda _key: events.append('slot'))
-    posts: list[dict | Exception] = [
-        CapitalComError("API error occured: error.too-many.requests"),
-        {'currentAccountId': '9374'},
-    ]
+    monkeypatch.setattr(rest, '_pace_encryption_key', lambda _key: events.append('key slot'))
+    monkeypatch.setattr(rest, '_pace_session_create', lambda _key: events.append('session slot'))
+    answers: list[dict | Exception] = []
 
     class _LoginBroker(CapitalCom):
         def __call__(self, endpoint: str, *, data: dict | None = None,
                      method: str = 'post', _level: int = 0) -> dict:
             events.append(f"{method} {endpoint}")
-            if endpoint == 'session/encryptionKey':
-                return {'encryptionKey': 'key', 'timeStamp': 1}
-            answer = posts.pop(0)
+            answer = answers.pop(0)
             if isinstance(answer, Exception):
                 raise answer
             return answer
 
     broker = _LoginBroker(config=CapitalComConfig(
         demo=True, user_email="u@example.com", api_key="k", api_password="p"))
-    broker._perform_session_login()
-    assert events == [
-        'get session/encryptionKey', 'slot', 'post session',
-        'get session/encryptionKey', 'slot', 'post session',
-    ]
+
+    def run(*scripted: dict | Exception) -> tuple[CapitalCom, list[str]]:
+        answers.extend(scripted)
+        broker._perform_session_login()
+        return broker, events
+
+    run.events = events
+    return run
+
+
+@pytest.mark.parametrize('answers, steps', [
+    ([_KEY_ANSWER, _THROTTLED, _KEY_ANSWER, _SESSION_ANSWER],
+     _KEY_STEP + _LOGIN_STEP + _KEY_STEP + _LOGIN_STEP),
+    ([_THROTTLED, _KEY_ANSWER, _SESSION_ANSWER], _KEY_STEP + _KEY_STEP + _LOGIN_STEP),
+    ([_THROTTLED, _THROTTLED, _KEY_ANSWER, _SESSION_ANSWER],
+     _KEY_STEP + _KEY_STEP + _KEY_STEP + _LOGIN_STEP),
+], ids=['session refused', 'key refused', 'key refused twice'])
+def __test_throttled_login_is_repeated_each_request_in_its_slot__(login, answers, steps):
+    """A login the venue throttled at either request is repeated, each request after its slot."""
+    broker, events = login(*answers)
+    assert events == steps
     assert broker.account_id == 'capitalcom-demo-9374'
+
+
+@pytest.mark.parametrize('answers, requests', [
+    ([_THROTTLED] * 3, 3), ([_REFUSED], 1),
+], ids=['throttled to the end', 'credentials refused'])
+def __test_login_gives_up_when_repeating_cannot_help__(login, answers, requests):
+    """Repeats are bounded, and an answer other than the rate limit is never repeated."""
+    with pytest.raises(CapitalComError):
+        login(*answers)
+    assert login.events.count('get session/encryptionKey') == requests
