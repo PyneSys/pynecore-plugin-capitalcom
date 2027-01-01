@@ -15,7 +15,7 @@ from time import time as epoch_time
 import pytest
 
 from pynecore import lib
-from pynecore.core.broker.disappearance import MissingResolution
+from pynecore.core.broker.disappearance import OWN_CANCEL_EXTRA, MissingResolution
 from pynecore.core.broker.exceptions import ExchangeConnectionError
 from pynecore.core.broker.journal import DispatchJournal
 from pynecore.core.broker.models import (
@@ -873,6 +873,10 @@ def __test_a_take_over_held_while_its_replacing_amend_cancels_is_not_sent_again_
 
     async def racing_call(endpoint, *, data=None, method='post'):
         if endpoint == 'workingorders/deal-W' and method == 'delete':
+            # The plugin's own cancel-and-replace is on record before its
+            # DELETE: a lost answer must not read as someone else's cancel.
+            requested = ctx.get_order(__test_helper_COID)
+            assert requested is not None and OWN_CANCEL_EXTRA in (requested.extras or {})
             await base._drain_agen(broker._reconcile_snapshot({'deal-P': position}, {}))
             raise OrderNotFoundError('gone', ref_type='deal_id')
         return await plain_call(endpoint, data=data, method=method)

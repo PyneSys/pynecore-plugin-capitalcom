@@ -3669,6 +3669,8 @@ class _ExecutionMixin(_CapitalComBase, ABC):
             retry_seq=new.retry_seq,
             coid_max_len=new.coid_max_len,
         )
+        assert isinstance(cancel.intent, CancelIntent)
+        self.note_own_cancel_sent(cancel.intent)
         if await self.execute_cancel(cancel):
             return await self.execute_entry(new)
         kept: list[ExchangeOrder] = []
